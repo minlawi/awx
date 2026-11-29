@@ -3305,3 +3305,1052 @@ kubectl rollout status deployment/kube-prometheus-stack-grafana -n monitoring
 ---
 
 > [← Back to Project Overview](./README.md)
+
+## 18. Monitor Ansible AWX with Prometheus and Grafana
+
+Ansible AWX has a built-in Prometheus metrics endpoint at `/api/v2/metrics/`. Because this endpoint is protected, we create a read-only local user (`System Auditor`), save its token in a Kubernetes `Secret`, connect Prometheus to AWX using a `ServiceMonitor`, and display live AWX job and capacity metrics in Grafana.
+
+---
+
+### 18.1 Basic Pre-Checks
+Before creating any new resources, confirm AWX and your monitoring stack are healthy and that Prometheus can discover `ServiceMonitor` objects across namespaces:
+
+```bash
+# 1. Confirm AWX pods and services are running
+kubectl get pods,svc -n awx
+
+# 2. Confirm Prometheus and Grafana pods are running
+kubectl get pods -n monitoring
+
+# 3. Check that Prometheus accepts ServiceMonitors without strict Helm labels
+kubectl get prometheus -n monitoring -o jsonpath='{.items[0].spec.serviceMonitorSelector}{"\n"}'
+```
+
+*Verification:*
+* `awx-demo-web`, `awx-demo-task`, and `awx-demo-postgres-15` are all `Running`, and `awx-demo-service` is listed.
+* Prometheus and Grafana pods in `monitoring` are `Running`.
+* The third command prints `{}` (empty selector—configured in Step 16.3 with `serviceMonitorSelectorNilUsesHelmValues: false`), meaning Prometheus automatically watches every `ServiceMonitor` in the cluster.
+
+---
+
+### 18.2 Create a Read-Only Metrics User & Token in AWX
+Create a **local** AWX user (not an LDAP user) so monitoring keeps working even if LLDAP is down:
+
+1. Open the **AWX Web UI** (`http://<AWX_VM_IP>:32000`) and go to **Access** → **Users** → **Add**.
+2. Fill in the user details:
+   * **Username:** `prometheus-metrics`
+   * **Password:** `<strong-local-password>`
+   * **User Type:** **`System Auditor`** *(Required—Normal Users receive HTTP `403 Forbidden` on `/api/v2/metrics/`)*
+   * **Organization:** `NetworkAutomation`
+   * Click **Save**.
+3. Log in as `prometheus-metrics` (or open **Access** → **Users** → **`prometheus-metrics`** → **Tokens** → **Add**):
+   * Set **Scope** to **`Read`**
+   * Click **Save** and copy the generated token immediately (`<AWX_METRICS_TOKEN>`).
+
+*Verification:* Under **Access → Users → `prometheus-metrics` → Tokens**, confirm a new token with scope `Read` is listed.
+
+---
+
+### 18.3 Test the AWX Metrics Endpoint
+Test the token directly from your Ubuntu host before configuring Kubernetes:
+
+```bash
+curl -s -H "Authorization: Bearer <AWX_METRICS_TOKEN>" \
+  http://<AWX_VM_IP>:32000/api/v2/metrics/ | head -n 20
+```
+
+*Verification:* The output shows Prometheus metrics starting with `# HELP awx_...` and `awx_...` values (such as `awx_system_info` and `awx_status_total`). If you see `Authentication credentials were not provided` or `permission denied`, re-check the token and make sure the user type is **System Auditor**.
+
+---
+
+### 18.4 Store the AWX Token in a Kubernetes Secret
+Save the token inside the **`monitoring`** namespace (Prometheus Operator requires the Secret to live in the same namespace as the `ServiceMonitor`):
+
+```bash
+kubectl create secret generic awx-metrics-token \
+  -n monitoring \
+  --from-literal=token='<AWX_METRICS_TOKEN>'
+```
+
+*Verification:* Run `kubectl describe secret awx-metrics-token -n monitoring` and confirm `Data` contains `token` with a non-zero byte size.
+
+---
+
+### 18.5 Check the AWX Service Labels and Port Name (Required Matching Fields)
+Before writing the `ServiceMonitor`, inspect `awx-demo-service` to see its exact labels and port name:
+
+```bash
+kubectl get svc awx-demo-service -n awx \
+  -o jsonpath='{.metadata.labels}{"\n"}{.spec.ports[*].name}{"\n"}'
+```
+
+*Example Output:*
+```text
+{"app.kubernetes.io/component":"awx","app.kubernetes.io/managed-by":"awx-operator","app.kubernetes.io/operator-version":"2.19.1","app.kubernetes.io/part-of":"awx-demo"}
+http
+```
+
+#### Critical Labels & Fields That MUST Match
+When configuring a `ServiceMonitor`, Prometheus uses **exact matches** to find the right Kubernetes Service, port, and auth token. If even one value below does not match, Prometheus will silently ignore the target or fail to scrape it:
+
+| What to Match | Value on K3s Resource | Matching Field in `ServiceMonitor` | Why It Matters |
+| :--- | :--- | :--- | :--- |
+| **Target Namespace** | `awx` (`svc/awx-demo-service`) | `spec.namespaceSelector.matchNames: [awx]` | Tells Prometheus to look inside the `awx` namespace instead of only `monitoring`. |
+| **Service Label 1** | **`app.kubernetes.io/component: awx`** | `spec.selector.matchLabels` | Selects **only** the AWX web service and skips `awx-demo-postgres-15` (`component=database`) and the operator metrics service. |
+| **Service Label 2** | **`app.kubernetes.io/part-of: awx-demo`** | `spec.selector.matchLabels` | Ties the scrape specifically to your `awx-demo` instance (helpful if multiple AWX instances exist). |
+| **Service Port Name** | **`http`** *(from `.spec.ports[*].name`)* | `spec.endpoints[].port: http` | Must be the **port name** (`http`), **not** the port number (`80` or `32000`). |
+| **Secret Name & Key** | Secret **`awx-metrics-token`**, key **`token`** (in `monitoring`) | `spec.endpoints[].authorization.credentials` | Tells Prometheus where to read the Bearer token for `/api/v2/metrics/`. |
+
+> **Tip:** If your Prometheus was installed **without** `serviceMonitorSelectorNilUsesHelmValues: false`, you must also add `labels: { release: kube-prometheus-stack }` under `metadata:` in the `ServiceMonitor` so Prometheus picks it up.
+
+---
+
+### 18.6 Create the `awx-metrics` `ServiceMonitor`
+Apply the `ServiceMonitor` using the exact labels and port name verified in Step 18.5:
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: awx-metrics
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - awx
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: awx
+      app.kubernetes.io/part-of: awx-demo
+  endpoints:
+    - port: http
+      path: /api/v2/metrics/
+      interval: 30s
+      authorization:
+        type: Bearer
+        credentials:
+          name: awx-metrics-token
+          key: token
+EOF
+```
+
+*Verification:* Run `kubectl get servicemonitor awx-metrics -n monitoring` and confirm `awx-metrics` is created.
+
+---
+
+### 18.7 Verify Target Discovery & Live Metrics in Prometheus and Grafana
+Wait 30–60 seconds for Prometheus to reload and complete its first scrape, then verify using any of the three methods below *(note: avoid `kubectl exec ... wget` into the Prometheus pod, as minimal Prometheus images do not include `wget`)*:
+
+1. **Method 1 — Verify Directly in Grafana Explore (Easiest):**
+   * Open Grafana (`http://<AWX_VM_IP>:30300`) → **Explore** → select **Prometheus** → switch to **Code** mode.
+   * Run `up{service="awx-demo-service"}` and confirm it returns **`1`** (target is **UP**).
+   * Run `awx_status_total` and confirm live AWX job counts (`successful`, `failed`, `running`, `pending`) appear.
+
+2. **Method 2 — Clean One-Shot In-Cluster `curl` Query (CLI):**
+   ```bash
+   kubectl run prom-check --rm -i -q --restart=Never --image=curlimages/curl -n monitoring -- \
+     sh -c 'curl -sS "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090/api/v1/query?query=awx_status_total"; echo; sleep 1' 2>/dev/null \
+     | grep -m1 '^{' \
+     | python3 -c 'import sys, json
+   for r in json.load(sys.stdin)["data"]["result"]:
+       print("{:<12} {}".format(r["metric"]["status"], r["value"][1]))'
+   ```
+   *Verification:* Prints a clean two-column list of live AWX job statuses and counts (e.g., `successful   185`, `failed       32`).
+
+3. **Method 3 — Check the Prometheus Web UI via `port-forward` (Browser):**
+   ```bash
+   kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090 --address 0.0.0.0
+   ```
+   * Open `http://<AWX_VM_IP>:9090/targets` in your browser and filter for `awx-metrics`.
+   * *Verification:* `serviceMonitor/monitoring/awx-metrics/0` shows **UP** (green) with no error message. Press `Ctrl+C` in the terminal to stop port-forwarding when done.
+
+---
+
+### 18.8 Visualize AWX Metrics in Grafana
+1. Open Grafana (`http://<AWX_VM_IP>:30300`) → **Dashboards** → **New** → **Import**.
+2. Enter community Dashboard ID **`12609`** (*Ansible AWX*) and click **Load**, select **Prometheus** as the data source, and click **Import**.
+3. *(Optional Custom Panels)* You can also build or extend panels using these core AWX PromQL queries:
+   * **Jobs by status (`successful`, `failed`, `running`, `pending`):**
+     ```promql
+     awx_status_total
+     ```
+   * **AWX capacity usage (%):**
+     ```promql
+     (awx_instance_consumed_capacity / awx_instance_capacity) * 100
+     ```
+   * **Active user sessions:**
+     ```promql
+     awx_sessions_total{type="user"}
+     ```
+   * **Total managed inventory hosts:**
+     ```promql
+     awx_hosts_total
+     ```
+
+*Verification:* Live AWX job totals, capacity utilization, active sessions, and host counts populate in Grafana and stay saved across restarts on your `1Gi` Grafana PVC.
+
+---
+
+> [← Back to Project Overview](./README.md)
+
+## 19. Monitor Cisco and Juniper Routers via SNMPv3 (Prometheus & Grafana)
+
+To monitor live network devices alongside your K3s services, we configure **SNMPv3 (`authPriv` with SHA and AES-128)** on Cisco IOS (`CR1`, `CR2`) and Juniper Junos (`JR1`), deploy **`prometheus-snmp-exporter` (v0.31.0)** on K3s using Helm, keep credentials isolated in a Kubernetes `Secret`, and import a custom **Network Devices (SNMPv3)** dashboard into Grafana.
+
+---
+
+### 19.1 Basic Pre-Checks
+Before changing router configs or installing the exporter, confirm your monitoring stack is healthy and your Ubuntu K3s host can reach all three routers:
+
+```bash
+# 1. Confirm Prometheus and Grafana pods are running
+kubectl get pods -n monitoring
+
+# 2. Check network reachability to all three routers
+for ip in 192.168.50.186 192.168.50.103 192.168.50.200; do
+  ping -c 2 -W 1 "$ip" > /dev/null && echo "$ip: REACHABLE" || echo "$ip: UNREACHABLE"
+done
+
+# 3. Install snmpwalk on the Ubuntu host for direct SNMPv3 testing
+sudo apt update && sudo apt install -y snmp
+```
+
+*Verification:* Prometheus and Grafana pods show `Running`, all three routers print `REACHABLE`, and `snmpwalk -V` prints the installed Net-SNMP version.
+
+---
+
+### 19.2 Configure SNMPv3 (`authPriv`) on Target Routers
+Use the same SNMPv3 user (`prom-snmp`), authentication password (`<AUTH_PASS>`), and encryption password (`<PRIV_PASS>`) on all three routers so one exporter auth profile can poll them all. Replace `<AWX_VM_IP>` with your K3s host IP.
+
+#### Cisco IOS (`CR1` `192.168.50.186` and `CR2` `192.168.50.103`)
+Restrict SNMP polling strictly to the K3s host using a standard ACL:
+
+```ios
+configure terminal
+
+ip access-list standard SNMP-RO-ACL
+ permit <AWX_VM_IP>
+!
+snmp-server view PROM-VIEW iso included
+snmp-server group PROM-RO v3 priv read PROM-VIEW access SNMP-RO-ACL
+snmp-server user prom-snmp PROM-RO v3 auth sha <AUTH_PASS> priv aes 128 <PRIV_PASS> access SNMP-RO-ACL
+
+end
+write memory
+```
+*Verification:* Run `show snmp user` on each Cisco router and confirm `User name: prom-snmp` appears with `Authentication Protocol: SHA` and `Privacy Protocol: AES128`.
+
+#### Juniper Junos (`JR1` `192.168.50.200`)
+Configure an SNMPv3 USM user (`SHA` + `AES-128`) and bind it to a read-only VACM view:
+
+```junos
+configure
+
+set snmp v3 usm local-engine user prom-snmp authentication-sha authentication-password "<AUTH_PASS>"
+set snmp v3 usm local-engine user prom-snmp privacy-aes128 privacy-password "<PRIV_PASS>"
+set snmp v3 vacm security-to-group security-model usm security-name prom-snmp group PROM-RO
+set snmp v3 vacm access group PROM-RO default-context-prefix security-model usm security-level privacy read-view PROM-VIEW
+set snmp view PROM-VIEW oid .1 include
+
+commit and-quit
+```
+*Verification:* Run `show configuration snmp` on `JR1` and confirm the `v3` USM user, VACM group `PROM-RO`, and view `PROM-VIEW` are committed.
+
+---
+
+### 19.3 Test SNMPv3 Directly from the K3s Host
+Always verify UDP port `161`, ACLs, and SNMPv3 passwords with `snmpwalk` before deploying to Kubernetes:
+
+```bash
+for ip in 192.168.50.186 192.168.50.103 192.168.50.200; do
+  echo "=== $ip ==="
+  snmpwalk -v3 -l authPriv -u prom-snmp \
+    -a SHA -A '<AUTH_PASS>' \
+    -x AES -X '<PRIV_PASS>' \
+    "$ip" 1.3.6.1.2.1.1.1.0
+done
+```
+
+*Verification:* All three routers return their OS description string (`STRING: Cisco IOS...` or `STRING: Juniper Networks...`) with no timeout or authentication errors.
+
+---
+
+### 19.4 Store SNMPv3 Credentials in a Kubernetes `Secret`
+Keeping credentials inside a Kubernetes `Secret` (`snmp-v3-auth`) ensures your Helm values file (`snmp-values.yaml`) has zero passwords and stays safe to commit to Git:
+
+```bash
+mkdir -p ~/monitoring-k3s && cd ~/monitoring-k3s
+
+cat << 'EOF' > snmp-auth.yml
+auths:
+  router_v3:
+    version: 3
+    security_level: authPriv
+    username: prom-snmp
+    auth_protocol: SHA
+    password: "<AUTH_PASS>"
+    priv_protocol: AES
+    priv_password: "<PRIV_PASS>"
+EOF
+
+kubectl create secret generic snmp-v3-auth -n monitoring \
+  --from-file=snmp-auth.yml --dry-run=client -o yaml | kubectl apply -f -
+
+rm -f snmp-auth.yml
+```
+
+*Verification:* Run `kubectl describe secret snmp-v3-auth -n monitoring` and confirm `Data` lists `snmp-auth.yml` with a non-zero byte size.
+
+---
+
+### 19.5 Create the Custom `routing_mib` `ConfigMap`
+The exporter's built-in `if_mib` handles interface traffic, status, and errors. Add this lightweight `ConfigMap` (`snmp-custom-modules`) to also collect **uptime**, **hostname (`sysName`)**, **BGP peer state**, and **OSPF neighbor state** across both Cisco and Juniper routers.
+
+> **Version Note:** `snmp_exporter` v0.31.0 requires `type: InetAddressIPv4` (not `IpAddress`) for IPv4 table indexes.
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: snmp-custom-modules
+  namespace: monitoring
+data:
+  routing-mib.yml: |
+    modules:
+      routing_mib:
+        walk:
+          - 1.3.6.1.2.1.1.3
+          - 1.3.6.1.2.1.1.5
+          - 1.3.6.1.2.1.15.3.1.2
+          - 1.3.6.1.2.1.14.10.1.6
+        metrics:
+          - name: sysUpTime
+            oid: 1.3.6.1.2.1.1.3
+            type: gauge
+          - name: sysName
+            oid: 1.3.6.1.2.1.1.5
+            type: DisplayString
+          - name: bgpPeerState
+            oid: 1.3.6.1.2.1.15.3.1.2
+            type: gauge
+            indexes:
+              - labelname: bgpPeerRemoteAddr
+                type: InetAddressIPv4
+          - name: ospfNbrState
+            oid: 1.3.6.1.2.1.14.10.1.6
+            type: gauge
+            indexes:
+              - labelname: ospfNbrIpAddr
+                type: InetAddressIPv4
+              - labelname: ospfNbrAddressLessIndex
+                type: gauge
+EOF
+```
+
+*Verification:* Run `kubectl get cm snmp-custom-modules -n monitoring` and confirm it shows `DATA: 1`.
+
+---
+
+### 19.6 Deploy `prometheus-snmp-exporter` with Helm
+
+#### Settings That Must Match
+Before applying `snmp-values.yaml`, verify these five links—a mismatch in any of them causes empty scrapes or crash loops:
+
+| Field in `snmp-values.yaml` | What It Must Match | Why It Matters |
+| :--- | :--- | :--- |
+| `extraArgs` → `/etc/snmp_exporter/snmp.yml` | Built-in chart config path | Passing any custom `--config.file` disables the default file unless `/etc/snmp_exporter/snmp.yml` is explicitly listed; omitting it causes `Unknown module 'if_mib'`. |
+| `serviceMonitor.module` (`if_mib`, `routing_mib`) | Built-in `if_mib` + key in `routing-mib.yml` | Tells the exporter which OID sets to walk on each router. |
+| `serviceMonitor.auth` (`router_v3`) | Key under `auths:` in `snmp-auth.yml` | Tells the exporter which SNMPv3 credentials to use. |
+| `extraConfigmapMounts` / `extraSecretMounts` | Exact K8s `ConfigMap` & `Secret` names | Mounts `snmp-custom-modules` and `snmp-v3-auth` at the exact paths referenced in `extraArgs`. |
+| `serviceMonitor.selector` (`release: kube-prometheus-stack`) | Prometheus Operator `ServiceMonitor` labels | Ensures Prometheus automatically discovers the router targets generated by the chart. |
+
+Create `snmp-values.yaml` and install/upgrade the Helm chart:
+
+```bash
+cd ~/monitoring-k3s
+
+cat << 'EOF' > snmp-values.yaml
+extraArgs:
+  - "--config.file=/etc/snmp_exporter/snmp.yml"
+  - "--config.file=/etc/snmp_exporter/custom/routing-mib.yml"
+  - "--config.file=/etc/snmp_exporter/auth/snmp-auth.yml"
+
+extraConfigmapMounts:
+  - name: snmp-custom-modules
+    mountPath: /etc/snmp_exporter/custom
+    configMap: snmp-custom-modules
+    readOnly: true
+
+extraSecretMounts:
+  - name: snmp-v3-auth
+    mountPath: /etc/snmp_exporter/auth
+    secretName: snmp-v3-auth
+    readOnly: true
+
+serviceMonitor:
+  enabled: true
+  namespace: monitoring
+  interval: 60s
+  scrapeTimeout: 30s
+  selector:
+    release: kube-prometheus-stack
+  module:
+    - if_mib
+    - routing_mib
+  auth:
+    - router_v3
+  params:
+    - name: cisco-186
+      target: 192.168.50.186
+    - name: cisco-103
+      target: 192.168.50.103
+    - name: junos-200
+      target: 192.168.50.200
+  selfMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+EOF
+
+helm upgrade --install snmp-exporter prometheus-community/prometheus-snmp-exporter \
+  -n monitoring -f snmp-values.yaml
+```
+
+*Verification:* Run `kubectl rollout status deployment/snmp-exporter-prometheus-snmp-exporter -n monitoring` and `kubectl get pods -n monitoring | grep snmp`, and confirm the pod is `1/1 Running` with `0` restarts.
+
+---
+
+### 19.7 Verify Live Scrapes and Prometheus Data (Clean CLI Output)
+Wait ~60 seconds for the first scrape interval to complete, then run these two checks:
+
+1. **Test a live scrape directly from `snmp-exporter:9116`:**
+   ```bash
+   kubectl run snmp-test --rm -i -q --restart=Never --image=curlimages/curl -n monitoring -- \
+     sh -c 'curl -sS "http://snmp-exporter-prometheus-snmp-exporter.monitoring.svc.cluster.local:9116/snmp?target=192.168.50.186&module=if_mib,routing_mib&auth=router_v3"; sleep 1' 2>/dev/null \
+     | grep -E '^(sysName|ifOperStatus|bgpPeerState|ospfNbrState|snmp_scrape_duration)' | head -n 15
+   ```
+   *Verification:* Returns `sysName{sysName="..."} 1`, `ifOperStatus{...}`, and `snmp_scrape_duration_seconds` with no HTTP 400/500 errors.
+
+2. **Verify Prometheus has ingested all three routers (clean formatted table):**
+   ```bash
+   kubectl run prom-snmp-check --rm -i -q --restart=Never --image=curlimages/curl -n monitoring -- \
+     sh -c 'curl -sS "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090/api/v1/query?query=sysName"; echo; sleep 1' 2>/dev/null \
+     | grep -m1 '^{' \
+     | python3 -c 'import sys, json
+   for r in json.load(sys.stdin)["data"]["result"]:
+       m = r["metric"]
+       print("{:<16} {:<20} value={}".format(m.get("instance",""), m.get("sysName",""), r["value"][1]))'
+   ```
+   *Verification:* All three routers (`192.168.50.186`, `192.168.50.103`, `192.168.50.200`) appear cleanly with their router hostname and `value=1`.
+
+---
+
+### 19.8 Import the Grafana Dashboard JSON (`network-devices-snmpv3.json`)
+Open Grafana (`http://<AWX_VM_IP>:30300`) → **Dashboards** → **New** → **Import**, paste the JSON below into **Import via dashboard JSON model**, click **Load** → **Import**, and confirm **Datasource** is set to **Prometheus**.
+
+*(This dashboard tracks Devices Up, Admin-Up/Oper-Down Interfaces, BGP Established `6`, OSPF Full `8`, Router Uptime, SNMP Scrape Duration, 64-bit Inbound/Outbound Traffic, Interface Errors & Discards, and a color-coded Interface Operational Status table.)*
+
+```json
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "count(sysName{instance=~\"$instance\"}) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Devices Up",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "count((ifOperStatus{instance=~\"$instance\"} == 2) and on(instance, ifIndex) (ifAdminStatus{instance=~\"$instance\"} == 1)) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Admin-Up / Oper-Down Interfaces",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "count(bgpPeerState{instance=~\"$instance\"} == 6) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "BGP Peers Established",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "count(ospfNbrState{instance=~\"$instance\"} == 8) or vector(0)",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "OSPF Neighbors Full",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "orange", "value": null },
+              { "color": "green", "value": 3600 }
+            ]
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "horizontal",
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "(sysUpTime{instance=~\"$instance\"} / 100) * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "instant": true,
+          "legendFormat": "{{sysName}} ({{instance}})",
+          "refId": "A"
+        }
+      ],
+      "title": "Router Uptime",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "auto"
+          },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull", "max"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "scrape_duration_seconds{instance=~\"$instance\"} * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "{{sysName}} ({{instance}})",
+          "refId": "A"
+        }
+      ],
+      "title": "SNMP Scrape Duration",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "bps"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 11 },
+      "id": 7,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull", "max"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "rate(ifHCInOctets{instance=~\"$instance\"}[5m]) * 8 * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "{{sysName}} - {{ifName}} {{ifAlias}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Interface Inbound Traffic (64-bit)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "bps"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 11 },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull", "max"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "rate(ifHCOutOctets{instance=~\"$instance\"}[5m]) * 8 * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "{{sysName}} - {{ifName}} {{ifAlias}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Interface Outbound Traffic (64-bit)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "pps"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 19 },
+      "id": 9,
+      "options": {
+        "legend": {
+          "calcs": ["lastNotNull", "max"],
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "rate(ifInErrors{instance=~\"$instance\"}[5m]) * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "In Errors | {{sysName}} - {{ifName}}",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "rate(ifOutErrors{instance=~\"$instance\"}[5m]) * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "Out Errors | {{sysName}} - {{ifName}}",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "rate(ifInDiscards{instance=~\"$instance\"}[5m]) * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "In Discards | {{sysName}} - {{ifName}}",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "rate(ifOutDiscards{instance=~\"$instance\"}[5m]) * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "legendFormat": "Out Discards | {{sysName}} - {{ifName}}",
+          "refId": "D"
+        }
+      ],
+      "title": "Interface Errors & Discards",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "$datasource"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            },
+            "inspect": false
+          },
+          "mappings": [
+            {
+              "options": {
+                "1": { "color": "green", "index": 0, "text": "UP" },
+                "2": { "color": "red", "index": 1, "text": "DOWN" },
+                "3": { "color": "yellow", "index": 2, "text": "TESTING" },
+                "5": { "color": "blue", "index": 3, "text": "DORMANT" },
+                "6": { "color": "purple", "index": 4, "text": "NOT PRESENT" }
+              },
+              "type": "value"
+            }
+          ]
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Status" },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": { "mode": "basic", "type": "color-background" }
+              }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 26 },
+      "id": 10,
+      "options": {
+        "cellHeight": "sm",
+        "showHeader": true,
+        "sortBy": [
+          { "desc": false, "displayName": "Router" }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "$datasource" },
+          "expr": "ifOperStatus{instance=~\"$instance\"} * on(instance) group_left(sysName) max by(instance, sysName)(sysName)",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Interface Operational Status",
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true,
+              "container": true,
+              "endpoint": true,
+              "ifIndex": true,
+              "job": true,
+              "namespace": true,
+              "pod": true,
+              "service": true
+            },
+            "indexByName": {
+              "sysName": 0,
+              "instance": 1,
+              "ifName": 2,
+              "ifDescr": 3,
+              "ifAlias": 4,
+              "Value": 5
+            },
+            "renameByName": {
+              "Value": "Status",
+              "ifAlias": "Description",
+              "ifDescr": "Type / Descr",
+              "ifName": "Interface",
+              "instance": "IP Address",
+              "sysName": "Router"
+            }
+          }
+        }
+      ],
+      "type": "table"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["network", "snmpv3", "cisco", "juniper"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": ["All"],
+          "value": ["$__all"]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "$datasource"
+        },
+        "definition": "label_values(sysName, instance)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Router IP",
+        "multi": true,
+        "name": "instance",
+        "options": [],
+        "query": {
+          "query": "label_values(sysName, instance)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Network Devices (SNMPv3)",
+  "uid": "network-devices-snmpv3",
+  "version": 1
+}
+```
+
+*Verification:* **Devices Up** shows `3`, **Router Uptime** lists `CR1`, `CR2`, and `JR1`, and the **Interface Operational Status** table renders color-coded `UP` / `DOWN` badges for all interfaces.
+
+---
+
+> [← Back to Project Overview](./README.md)
