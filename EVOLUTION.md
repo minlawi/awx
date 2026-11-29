@@ -1,6 +1,6 @@
 # Architecture Evolution: Problems Solved, Improvements & Limitations
 
-This document traces how each milestone improved or expanded on the previous stage, highlighting **what was solved**, the **key improvements**, and the **current limitations** from **Task 2 through Task 17**.
+This document traces how each milestone improved or expanded on the previous stage, highlighting **what was solved**, the **key improvements**, and the **current limitations** from **Task 2 through Task 19**.
 
 > **Note:** **Task 1** (installing AWX on K3s) establishes the baseline control plane, so comparisons begin at **Task 2**.
 
@@ -24,6 +24,8 @@ This document traces how each milestone improved or expanded on the previous sta
 | **Task&nbsp;15&nbsp;(Enhances&nbsp;Tasks&nbsp;12&nbsp;&amp;&nbsp;14)** | 3-Node Vault Raft Cluster (`StatefulSet`) | Single-pod Vault `file` storage SPOF & no HA failover | Zero-data-loss migration (`file` → `raft`), 3-node quorum with automatic leader election & cluster-aware auto-unseal |
 | **Task&nbsp;16&nbsp;(Enhances&nbsp;Task&nbsp;15)** | Vault Monitoring (Prometheus + Grafana `25314`) | Manual CLI checks to see if Vault pods are sealed or healthy | Live dashboard tracking unsealed nodes, active leader, leases, and API success rates with persistent Grafana & disk-safe Prometheus storage |
 | **Task&nbsp;17&nbsp;(Enhances&nbsp;Tasks&nbsp;11,&nbsp;15&nbsp;&amp;&nbsp;16)** | Centralized LDAP Admin UI Sign-In (Vault, AWX, TARANAC & Grafana) | Separate local admin passwords & daily Vault root token usage across 4 UIs | Unified LLDAP sign-in using per-service `lldap_strict_readonly` bind accounts & dedicated admin groups, isolated from router automation & CI/CD bot |
+| **Task&nbsp;18&nbsp;(Enhances&nbsp;Tasks&nbsp;1&nbsp;&amp;&nbsp;16)** | AWX Monitoring (Prometheus + Grafana `12609`) | Checking the AWX UI manually for job failures, queue backlogs, or capacity limits | Read-only local `System Auditor` token in K8s `Secret`, `awx-metrics` `ServiceMonitor` scraping `/api/v2/metrics/` every 30s, and live Grafana visibility |
+| **Task&nbsp;19&nbsp;(Enhances&nbsp;Task&nbsp;16)** | Multi-Vendor Router Monitoring (SNMPv3 `snmp-exporter` + Grafana) | Zero visibility into live Cisco/Juniper interfaces, traffic, or BGP/OSPF health | Encrypted SNMPv3 (`authPriv` SHA/AES-128) via K8s `Secret`, `if_mib` + custom `routing_mib` (`InetAddressIPv4`), 60s `ServiceMonitor`, and custom Grafana dashboard |
 
 ---
 
@@ -104,7 +106,7 @@ This document traces how each milestone improved or expanded on the previous sta
 * **Current Limitations (Future Production Hardening):**
   * **Policy Tampering Protection:** Keeping `policies/` inside the same repository allows an engineer with direct push access to edit the policy alongside inventory changes; production pipelines protect `policies/` with GitHub `CODEOWNERS` / branch protection or pull policies from a separate read-only security repository.
   * **UI Bypass Coverage:** Manual Job Template launches directly inside the AWX Web UI skip the GitHub Actions gate; runtime policy validation (e.g., querying an OPA service inside K3s during `site.yml`) can close this gap.
-  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 18**.
+  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 20**.
 
 ### Task 14 (Enhances Tasks 2 & 12): Ephemeral GitHub App Tokens via HashiCorp Vault
 * **What We Solved:** Eliminated static GitHub SSH Deploy Keys (`ed25519`) from both AWX and GitHub so engineers no longer manage or manually rotate standing repository keys. Every AWX Project Sync and Inventory Sync dynamically pulls the latest commits over HTTPS (`https://github.com/minlawi/awx.git`) using a freshly minted token.
@@ -113,7 +115,7 @@ This document traces how each milestone improved or expanded on the previous sta
   * **Blast-Radius Isolation:** Source Control authentication (`awx-github-vault-approle` → `awx-read-github`) is strictly isolated from Network AAA authentication (`awx-ldap-vault-approle` → `awx-read-ldap`), ensuring a compromised lookup credential in one domain cannot access secrets in the other.
 * **Current Limitations (Future Production Hardening):**
   * **Master Signing Key Rotation:** While `ghs_...` tokens expire after 1 hour, the GitHub App `.pem` private key stored in Vault (`github/config`) remains static and should be rotated periodically (e.g., every 90 days) in production.
-  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 18**.
+  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 20**.
 
 ### Task 15 (Enhances Tasks 12 & 14): 3-Node HashiCorp Vault Raft Cluster (`StatefulSet`)
 * **What We Solved:** Eliminated the single-pod Vault `file` storage limitation (`HA Enabled: false`) by migrating Vault to a **3-node High-Availability Raft `StatefulSet`** (`vault-0`, `vault-1`, `vault-2`) via `vault operator migrate` with zero data loss—preserving all existing `ldap/` and `github/` secrets engines, AppRoles, policies, the GitHub plugin (`v2.3.2`), and the `:30820` NodePort Service.
@@ -131,7 +133,7 @@ This document traces how each milestone improved or expanded on the previous sta
 * **Current Limitations (Future Production Hardening):**
   * **Single Underlying Host:** Because all Raft pods run on the same single-node K3s VM, pod-level failover works cleanly, but a host VM failure still takes down all replicas; production clusters spread Raft peers across separate nodes/availability zones.
   * **Auto-Unseal & Transport:** Still relies on the host-level Shamir cron script and plaintext HTTP (`:30820`) on the lab LAN; production clusters should use Cloud KMS/Transit Auto-Unseal and end-to-end TLS.
-  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 18**.
+  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 20**.
 
 ### Task 16 (Enhances Task 15): Vault Monitoring with Prometheus & Grafana
 * **What We Solved:** Removed the need to run manual CLI checks (`vault status`, `vault operator raft list-peers`) to know if Vault pods are sealed, down, or failing API requests.
@@ -140,7 +142,7 @@ This document traces how each milestone improved or expanded on the previous sta
   * **Ready-to-Use Dashboard & Persistent Storage:** Imported Grafana Dashboard ID **`25314`** (`Vault / Overview`) to track unsealed nodes, total nodes, scrape health, active leases, and API response rates (`2xx` / `4xx` / `5xx`) in real time, backed by a `1Gi` `local-path` PVC so dashboards persist across pod restarts and Helm upgrades.
   * **Disk-Safe Storage:** Configured Prometheus with `5d` retention, a `2GB` size cap, and a `3Gi` PVC so monitoring data never fills up the K3s host disk.
 * **Current Limitations (Future Production Hardening):**
-  * **Service Coverage:** Monitoring currently covers HashiCorp Vault and K3s; AWX (`/api/v2/metrics/`), TARANAC, and LLDAP probes (`blackbox_exporter`) will be added next.
+  * **Service Coverage:** Initial deployment covered HashiCorp Vault and K3s; AWX (`/api/v2/metrics/`) and Cisco/Juniper router SNMPv3 monitoring were added in **Tasks 18 & 19**, while TARANAC and LLDAP probes remain for future expansion.
   * **Alerting & Auth:** Alertmanager notification routing (Slack/Telegram/Email) is not configured yet, and Vault metrics use `unauthenticated_metrics_access = true` over plain HTTP on the lab network instead of a scoped Prometheus token over HTTPS.
 
 ### Task 17 (Enhances Tasks 11, 15 & 16): Centralized LDAP Sign-In for Admin UIs (Vault, AWX, TARANAC & Grafana)
@@ -151,7 +153,28 @@ This document traces how each milestone improved or expanded on the previous sta
   * **Resilient CI/CD Decoupling:** Automated GitHub Actions API calls remain bound to the local least-privilege `github-actions-bot` (`Execute`-only) rather than an LDAP user, preventing directory outages or personal account changes from breaking deployments.
 * **Current Limitations (Future Production Hardening):**
   * **Transport Security:** Admin UI LDAP binds run over plain `ldap://` (`30389` / `3890`) on the lab LAN/cluster network; production setups should enforce `ldaps://` or StartTLS.
-  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 18**.
+  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 20**.
+
+### Task 18 (Enhances Tasks 1 & 16): Ansible AWX Monitoring with Prometheus & Grafana
+* **What We Solved:** Eliminated manual checks inside the AWX Web UI to track job success/failure totals, pending queues, active user sessions, or execution capacity exhaustion.
+* **Key Improvement:**
+  * **Least-Privilege Local Monitoring Account:** Created a dedicated local `prometheus-metrics` **`System Auditor`** account with a **`Read`**-scoped OAuth2 token stored in a `monitoring` Kubernetes `Secret` (`awx-metrics-token`)—keeping telemetry resilient even if LLDAP is unavailable and granting zero write or execute permissions.
+  * **Exact Cross-Namespace Service Discovery:** Configured an `awx-metrics` `ServiceMonitor` matching `app.kubernetes.io/component: awx`, `app.kubernetes.io/part-of: awx-demo`, and port name `http` inside namespace `awx`, ensuring Prometheus scrapes only `awx-demo-service` (`/api/v2/metrics/`) every 30s while ignoring Postgres and operator services.
+  * **Grafana Visibility:** Connected AWX metrics (`awx_status_total`, `awx_instance_capacity`, `awx_sessions_total`, `awx_hosts_total`) to Grafana (Dashboard ID **`12609`** and Explore queries) backed by persistent storage.
+* **Current Limitations (Future Production Hardening):**
+  * **Alerting & Transport:** Prometheus scrapes `/api/v2/metrics/` over internal cluster HTTP without Alertmanager notifications for spike failures or capacity saturation.
+  * **Static Token Lifecycle:** The AWX Read token in `awx-metrics-token` does not auto-rotate; production environments should rotate it periodically or manage it via an external secrets operator.
+
+### Task 19 (Enhances Task 16): Multi-Vendor Router Monitoring via SNMPv3 (Prometheus & Grafana)
+* **What We Solved:** Closed the observability gap on managed network devices (`CR1`, `CR2`, and `JR1`) by extending the K3s Prometheus + Grafana stack with `prometheus-snmp-exporter` (`v0.31.0`) to continuously track router uptime, 64-bit interface throughput, errors/discards, admin-up/oper-down faults, and BGP/OSPF neighbor health.
+* **Key Improvement:**
+  * **Encrypted & Git-Safe Credentials:** Enforced **SNMPv3 `authPriv` (SHA + AES-128)** across Cisco IOS (ACL-restricted) and Juniper Junos (VACM-configured) routers, isolating credentials inside a Kubernetes `Secret` (`snmp-v3-auth` mounted at `/etc/snmp_exporter/auth/snmp-auth.yml`) so `snmp-values.yaml` stays safe to commit to Git.
+  * **Lean Multi-Vendor OID Design:** Combined the built-in `if_mib` module (64-bit `ifHCInOctets`/`ifHCOutOctets` counters + `ifName`/`ifAlias` lookups) with a lightweight `ConfigMap` (`snmp-custom-modules` → `routing-mib.yml`) polling standard IETF OIDs (`sysUpTime`, `sysName`, `bgpPeerState`, `ospfNbrState` using `InetAddressIPv4` indexes for v0.31.0), avoiding offline MIB compilation.
+  * **CPU-Friendly Scraping & Custom NOC Dashboard:** Set `ServiceMonitor` scraping to `60s` (`scrapeTimeout: 30s`) with `selfMonitor` enabled, and built a custom **Network Devices (SNMPv3)** Grafana dashboard JSON using `max by(instance, sysName)` joins and an admin-up filter (`ifAdminStatus == 1` and `ifOperStatus == 2`) so intentionally shut ports never trigger false faults.
+* **Current Limitations (Future Production Hardening):**
+  * **Alerting & Syslog:** Prometheus alert rules (Alertmanager notifications for router down, link flaps, or BGP/OSPF drops) and Syslog aggregation via Grafana Loki are not configured yet.
+  * **Vendor-Specific Telemetry:** Standard IETF MIBs cover interfaces and routing peer states; device-specific CPU, memory, or hardware sensor OIDs require generating vendor-specific `snmp.yml` modules or migrating to streaming telemetry (gNMI).
+  * **Outage Resilience:** Break-glass fallback workflows for Vault, TARANAC, and LLDAP outages remain to be built in **Task 20**.
 
 ---
 
