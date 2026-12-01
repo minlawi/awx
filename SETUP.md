@@ -975,14 +975,18 @@ sudo podman build -t localhost/awx-ee-multivendor:latest .
 ```bash
 # Import into K3s containerd and clean up local Podman cache
 sudo podman save localhost/awx-ee-multivendor:latest | sudo k3s ctr images import -
+sudo k3s ctr images label localhost/awx-ee-multivendor:latest io.cri-containerd.pinned=pinned
 sudo podman rmi -f localhost/awx-ee-multivendor:latest
 sudo podman image prune -f
 ```
 
-*Verification:* Confirm the image is registered in K3s:
+*Verification:* `localhost/awx-ee-multivendor:latest` appears in the output with `io.cri-containerd.pinned=pinned` at the end of the line.
 ```bash
 sudo k3s crictl images | grep awx-ee-multivendor
+sudo k3s ctr images ls | grep awx-ee-multivendor
 ```
+
+> **Note:** In K3s, locally imported AWX Execution Environment images usually disappear because of Kubelet Image Garbage Collection (ImageGC)—not a bug in AWX.
 
 ---
 
