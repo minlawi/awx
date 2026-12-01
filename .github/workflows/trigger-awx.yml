@@ -81,7 +81,7 @@ jobs:
           }
 
           # 1. Probe Vault (HTTP 200 = initialized, unsealed, active), TARANAC (TCP 49), and LLDAP
-          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_ADDR}/v1/sys/health" || echo "000")
+          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_ADDR}/v1/sys/health?standbyok=true" || echo "000")
           nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
           nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
 
