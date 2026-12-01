@@ -29,12 +29,19 @@ jobs:
           # Check hosts.ini + all YAML files under inventory/
           conftest test --combine -p policies/ /tmp/hosts.ini.yml $(find inventory -name '*.yml' -o -name '*.yaml')
 
-      # Detect modified playbooks or variable files, extract matching tags, and trigger the master AWX template
+      # Detect modified playbooks or variable files, probe control plane, sync inventory, and launch AWX
       - name: Detect changed features and launch AWX
         env:
           AWX_URL: ${{ secrets.AWX_BASE_URL }}
           AWX_TOKEN: ${{ secrets.AWX_API_TOKEN }}
-          TEMPLATE_ID: 17 # Master-Network-Deploy (site.yml) Job Template ID
+          NORMAL_SOURCE_ID: 14      # Git-Inventory-GitHub-App
+          BREAKGLASS_SOURCE_ID: 23  # Git-Inventory-SSH
+          NORMAL_TEMPLATE_ID: 17    # master_job_template
+          BREAKGLASS_TEMPLATE_ID: 21 # breakglass_job_template
+          VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+          TARANAC_IP: ${{ secrets.TARANAC_IP }}
+          LLDAP_IP: ${{ secrets.LLDAP_IP }}
+          LLDAP_PORT: ${{ secrets.LLDAP_PORT || '3890' }}
         run: |
           # Compare the latest commit against the previous one and extract unique feature names as Ansible tags
           # Watches: playbooks/, inventory/host_vars/<device>/, and inventory/group_vars/all/
@@ -45,14 +52,47 @@ jobs:
             | sort -u \
             | paste -sd, -)
 
-          # Only call the AWX API if at least one network playbook or variable file changed
-          if [ -n "$TAGS" ]; then
-            echo "Detected feature changes. Launching Template $TEMPLATE_ID with tags: $TAGS"
-            curl -f -s -S -X POST "$AWX_URL/api/v2/job_templates/$TEMPLATE_ID/launch/" \
-              -H "Authorization: Bearer $AWX_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "{\"job_tags\": \"$TAGS\"}"
-          else
-            # Skip AWX cleanly for docs or unrelated repo changes
+          # Skip AWX cleanly for docs or unrelated repo changes
+          if [ -z "$TAGS" ]; then
             echo "No playbook, host_vars, or global group_vars changes detected. Skipping AWX."
+            exit 0
           fi
+
+          # 1. Probe Vault (HTTP 200 = initialized, unsealed, active), TARANAC (TCP 49), and LLDAP
+          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_ADDR}/v1/sys/health" || echo "000")
+          nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
+          nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
+
+          # 2. Route to Normal vs. Break-Glass lane
+          if [ "$VAULT_HTTP" = "200" ] && [ "$TARANAC_UP" = "true" ] && [ "$LLDAP_UP" = "true" ]; then
+            echo "Control plane healthy. Using Normal lane (Source $NORMAL_SOURCE_ID -> Template $NORMAL_TEMPLATE_ID)..."
+            SOURCE_ID="$NORMAL_SOURCE_ID"
+            TEMPLATE_ID="$NORMAL_TEMPLATE_ID"
+          else
+            echo "Outage detected (Vault=$VAULT_HTTP, TARANAC=$TARANAC_UP, LLDAP=$LLDAP_UP). Using Break-Glass lane (Source $BREAKGLASS_SOURCE_ID -> Template $BREAKGLASS_TEMPLATE_ID)..."
+            SOURCE_ID="$BREAKGLASS_SOURCE_ID"
+            TEMPLATE_ID="$BREAKGLASS_TEMPLATE_ID"
+          fi
+
+          # 3. Trigger the selected Inventory Source sync and wait for completion
+          UPDATE_ID=$(curl -f -s -S -X POST "${AWX_URL}/api/v2/inventory_sources/${SOURCE_ID}/update/" \
+            -H "Authorization: Bearer ${AWX_TOKEN}" | jq -r '.inventory_update')
+
+          for i in $(seq 1 30); do
+            STATUS=$(curl -f -s -S "${AWX_URL}/api/v2/inventory_updates/${UPDATE_ID}/" \
+              -H "Authorization: Bearer ${AWX_TOKEN}" | jq -r '.status')
+            echo "Inventory sync #${UPDATE_ID} status: ${STATUS}"
+            if [ "$STATUS" = "successful" ]; then break; fi
+            if [ "$STATUS" = "failed" ] || [ "$STATUS" = "error" ] || [ "$STATUS" = "canceled" ]; then
+              echo "Inventory sync #${UPDATE_ID} failed with status: ${STATUS}"
+              exit 1
+            fi
+            sleep 3
+          done
+
+          # 4. Launch the selected Job Template with detected tags
+          echo "Launching Template $TEMPLATE_ID with tags: $TAGS"
+          curl -f -s -S -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
+            -H "Authorization: Bearer ${AWX_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"job_tags\": \"$TAGS\"}"
