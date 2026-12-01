@@ -84,6 +84,8 @@ jobs:
           VAULT_CLEAN="${VAULT_ADDR#http://}"
           VAULT_CLEAN="${VAULT_CLEAN#https://}"
           VAULT_CLEAN="${VAULT_CLEAN%/}"
+          echo "VAULT_CLEAN length: ${#VAULT_CLEAN}"
+          curl -S -s -o /dev/null -w "Vault probe exit=%{exitcode} http=%{http_code}\n" --max-time 3 "http://${VAULT_CLEAN}/v1/sys/health?standbyok=true" || true
           VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_CLEAN}/v1/sys/health?standbyok=true" || true)
           nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
           nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
