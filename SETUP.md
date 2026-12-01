@@ -986,7 +986,9 @@ sudo k3s crictl images | grep awx-ee-multivendor
 sudo k3s ctr images ls | grep awx-ee-multivendor
 ```
 
-> **Note:** In K3s, locally imported AWX Execution Environment images usually disappear because of Kubelet Image Garbage Collection (ImageGC)—not a bug in AWX.
+> **Note:** Always pin locally imported AWX Execution Environment images in K3s (`io.cri-containerd.pinned=pinned`) so Kubelet Image Garbage Collection does not automatically prune them at 85% disk usage and cause `ErrImageNeverPull`.
+
+> **Recommendation:** Leave the **Execution Environment** field blank (defaulting to AWX's built-in `Control Plane Execution Environment` / default EE) for Project and Inventory syncs from GitHub—do not rely on your Custom EE for Source of Truth syncs.
 
 ---
 
