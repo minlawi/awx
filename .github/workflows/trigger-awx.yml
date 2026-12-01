@@ -1,121 +1,93 @@
-# Workflow name displayed in the GitHub Actions tab
 name: Trigger AWX Selectively
 
-# Run this workflow whenever code is pushed to the main branch
 on:
   push:
-    branches:
-      - main
+    branches: [main]
 
 jobs:
   trigger:
-    # Use the local runner hosted on the AWX VM so we can reach AWX over LAN
     runs-on: self-hosted
 
     steps:
-      # Download the repository with the last 2 commits so git diff can compare HEAD vs HEAD~1
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 2
 
-      # Run OPA policy checks first; if any rule fails, the job aborts and AWX is never called
       - name: OPA Policy Check (Loopback /32 & Duplicate IPs)
         run: |
-          # Turn IPs from hosts.ini into a simple YAML list for Conftest
-          echo "hosts_ini_ips:" > /tmp/hosts.ini.yml
-          { grep -v '^\s*#' inventory/hosts.ini | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' || true; } | sed 's/^/  - /' >> /tmp/hosts.ini.yml
+          {
+            echo "hosts_ini_ips:"
+            grep -v '^\s*#' inventory/hosts.ini | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sed 's/^/  - /' || true
+          } > /tmp/hosts.ini.yml
 
-          # Check hosts.ini + all YAML files under inventory/
           conftest test --combine -p policies/ /tmp/hosts.ini.yml $(find inventory -name '*.yml' -o -name '*.yaml')
 
-      # Detect modified playbooks or variable files, probe control plane, sync project & inventory, and launch AWX
       - name: Detect changed features and launch AWX
         env:
           AWX_URL: ${{ secrets.AWX_BASE_URL }}
           AWX_TOKEN: ${{ secrets.AWX_API_TOKEN }}
-          NORMAL_PROJECT_ID: 15      # Master-Project
-          BREAKGLASS_PROJECT_ID: 9   # Breakglass-Project
-          NORMAL_SOURCE_ID: 14       # Git-Inventory-GitHub-App
-          BREAKGLASS_SOURCE_ID: 23   # Git-Inventory-SSH
-          NORMAL_TEMPLATE_ID: 17     # master_job_template
-          BREAKGLASS_TEMPLATE_ID: 21 # breakglass_job_template
           VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
           TARANAC_IP: ${{ secrets.TARANAC_IP }}
           LLDAP_IP: ${{ secrets.LLDAP_IP }}
           LLDAP_PORT: ${{ secrets.LLDAP_PORT || '3890' }}
         run: |
-          # Compare the latest commit against the previous one and extract unique feature names as Ansible tags
-          # Watches: playbooks/, inventory/host_vars/<device>/, and inventory/group_vars/all/
+          # 1. Extract Ansible tags from changed playbooks/vars (exit early if none)
           TAGS=$(git diff --name-only HEAD~1 HEAD \
-            | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' \
-            | xargs -r -n1 basename \
-            | sed 's/\.yml$//' \
-            | sort -u \
-            | paste -sd, -)
+            | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' || true)
+          TAGS=$(echo "$TAGS" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
 
-          # Skip AWX cleanly for docs or unrelated repo changes
           if [ -z "$TAGS" ]; then
-            echo "No playbook, host_vars, or global group_vars changes detected. Skipping AWX."
+            echo "No playbook or variable changes detected. Skipping AWX."
             exit 0
           fi
 
-          # Helper to poll an AWX update job until completion (max 120s)
-          wait_for_awx_job() {
-            local endpoint="$1"
-            local label="$2"
-            local status=""
-            for i in $(seq 1 40); do
-              status=$(curl -f -s -S "${AWX_URL}/api/v2/${endpoint}/" \
-                -H "Authorization: Bearer ${AWX_TOKEN}" | jq -r '.status')
-              echo "${label} status: ${status}"
-              if [ "$status" = "successful" ]; then return 0; fi
-              if [ "$status" = "failed" ] || [ "$status" = "error" ] || [ "$status" = "canceled" ]; then
-                echo "${label} failed with status: ${status}"
-                exit 1
-              fi
+          # Helper: Authenticated AWX API call
+          awx_api() {
+            curl -fsS -H "Authorization: Bearer ${AWX_TOKEN}" "$@"
+          }
+
+          # Helper: Trigger an AWX sync and poll until completion (max 120s)
+          sync_and_wait() {
+            local resource="$1" id="$2" poll_path="$3" label="$4"
+            local update_id status
+
+            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" | jq -r '.project_update // .inventory_update // .id')
+
+            for _ in $(seq 1 40); do
+              status=$(awx_api "${AWX_URL}/api/v2/${poll_path}/${update_id}/" | jq -r '.status')
+              echo "${label} #${update_id}: ${status}"
+              case "$status" in
+                successful) return 0 ;;
+                failed|error|canceled) exit 1 ;;
+              esac
               sleep 3
             done
-            echo "${label} timed out (last status: ${status})"
+            echo "${label} #${update_id} timed out (last status: ${status})"
             exit 1
           }
 
-          # 1. Probe Vault (HTTP 200 = initialized, unsealed, active/standby), TARANAC (TCP 49), and LLDAP
-          VAULT_CLEAN="${VAULT_ADDR#http://}"
-          VAULT_CLEAN="${VAULT_CLEAN#https://}"
-          VAULT_CLEAN="${VAULT_CLEAN%/}"
-          echo "VAULT_CLEAN length: ${#VAULT_CLEAN}"
-          curl -S -s -o /dev/null -w "Vault probe exit=%{exitcode} http=%{http_code}\n" --max-time 3 "http://${VAULT_CLEAN}/v1/sys/health?standbyok=true" || true
-          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_CLEAN}/v1/sys/health?standbyok=true" || true)
+          # 2. Probe control plane (Vault, TARANAC, LLDAP)
+          VAULT_HOST="${VAULT_ADDR#http://}"
+          VAULT_HOST="${VAULT_HOST#https://}"
+          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_HOST%/}/v1/sys/health?standbyok=true" || true)
           nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
           nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
 
-          # 2. Route to Normal vs. Break-Glass lane
+          # 3. Select Normal vs. Break-Glass lane
           if [ "$VAULT_HTTP" = "200" ] && [ "$TARANAC_UP" = "true" ] && [ "$LLDAP_UP" = "true" ]; then
-            echo "Control plane healthy. Using Normal lane (Project $NORMAL_PROJECT_ID -> Source $NORMAL_SOURCE_ID -> Template $NORMAL_TEMPLATE_ID)..."
-            PROJECT_ID="$NORMAL_PROJECT_ID"
-            SOURCE_ID="$NORMAL_SOURCE_ID"
-            TEMPLATE_ID="$NORMAL_TEMPLATE_ID"
+            echo "Control plane healthy -> Normal lane (Project 15, Source 14, Template 17)"
+            PROJECT_ID=15; SOURCE_ID=14; TEMPLATE_ID=17
           else
-            echo "Outage detected (Vault=$VAULT_HTTP, TARANAC=$TARANAC_UP, LLDAP=$LLDAP_UP). Using Break-Glass lane (Project $BREAKGLASS_PROJECT_ID -> Source $BREAKGLASS_SOURCE_ID -> Template $BREAKGLASS_TEMPLATE_ID)..."
-            PROJECT_ID="$BREAKGLASS_PROJECT_ID"
-            SOURCE_ID="$BREAKGLASS_SOURCE_ID"
-            TEMPLATE_ID="$BREAKGLASS_TEMPLATE_ID"
+            echo "Outage detected (Vault=$VAULT_HTTP, TARANAC=$TARANAC_UP, LLDAP=$LLDAP_UP) -> Break-Glass lane (Project 9, Source 23, Template 21)"
+            PROJECT_ID=9; SOURCE_ID=23; TEMPLATE_ID=21
           fi
 
-          # 3. Sync Project first and wait for completion
-          PROJ_UPDATE_ID=$(curl -f -s -S -X POST "${AWX_URL}/api/v2/projects/${PROJECT_ID}/update/" \
-            -H "Authorization: Bearer ${AWX_TOKEN}" | jq -r '.project_update // .id')
-          wait_for_awx_job "project_updates/${PROJ_UPDATE_ID}" "Project sync #${PROJ_UPDATE_ID}"
+          # 4. Sync Project -> Sync Inventory -> Launch Job Template
+          sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
+          sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
 
-          # 4. Sync Inventory Source and wait for completion
-          INV_UPDATE_ID=$(curl -f -s -S -X POST "${AWX_URL}/api/v2/inventory_sources/${SOURCE_ID}/update/" \
-            -H "Authorization: Bearer ${AWX_TOKEN}" | jq -r '.inventory_update // .id')
-          wait_for_awx_job "inventory_updates/${INV_UPDATE_ID}" "Inventory sync #${INV_UPDATE_ID}"
-
-          # 5. Launch the selected Job Template with detected tags
-          echo "Launching Template $TEMPLATE_ID with tags: $TAGS"
-          curl -f -s -S -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
-            -H "Authorization: Bearer ${AWX_TOKEN}" \
+          echo "Launching Template ${TEMPLATE_ID} with tags: ${TAGS}"
+          awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
             -H "Content-Type: application/json" \
-            -d "{\"job_tags\": \"$TAGS\"}"
+            -d "{\"job_tags\": \"${TAGS}\"}"
