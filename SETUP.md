@@ -1053,102 +1053,1138 @@ EOF
 
 ## 14. Ephemeral GitHub App Tokens with HashiCorp Vault
 
-To replace static SSH Deploy Keys for normal operations, we register a read-only **GitHub App**, load `vault-plugin-secrets-github` into Vault, and mint 1-hour HTTPS tokens on demand for AWX.
+To replace static GitHub SSH Deploy Keys in normal operations, we register a read-only **GitHub App**, update `vault.yaml` to download and mount `vault-plugin-secrets-github` via an init container, configure a read-only permission set and isolated AppRole (`awx-github-vault-approle`), and switch AWX to HTTPS sync.
 
-### 14.1 Register the GitHub App & Enable the Vault Plugin
+### 14.1 Create & Install the GitHub App on GitHub
 
-1. On GitHub (**Settings** → **Developer settings** → **GitHub Apps**), create an app with **Repository permissions → Contents: Read-only**, install it on your repo, and download the `.pem` private key.
-2. Mount `vault-plugin-secrets-github` in `/vault/plugins` via an init container, register its SHA-256 checksum, and enable `github/`:
+1. **Register a New GitHub App:**
+   * Open GitHub **Settings** → **Developer settings** → **GitHub Apps** → **New GitHub App**.
+   * **GitHub App name:** `<your-unique-app-name>` *(e.g., `awx-sot-vault-sync`)*
+   * **Homepage URL:** `https://github.com/<your-username>/<your-repo>`
+   * **Webhook:** Uncheck **Active** *(Vault only calls GitHub outbound to mint tokens)*.
+   * **Permissions → Repository permissions:** Set **Contents** to `Read-only` *(leave all others as `No access`)*.
+   * **Where can this GitHub App be installed?** Select **Only on this account**, then click **Create GitHub App**.
+2. **Record the App ID & Generate a Private Key:**
+   * Copy the numeric **App ID** (e.g., `5920246`) from the **General** page.
+   * Scroll to **Private keys** and click **Generate a private key** to download the `.pem` file.
+3. **Install the App & Record the Installation ID:**
+   * Click **Install App** → select your account → **Only select repositories** → pick your SOT repo → **Install**.
+   * Copy the numeric **Installation ID** from the browser URL (`https://github.com/settings/installations/<INSTALLATION_ID>`).
+4. **Copy the Private Key to the AWX VM:**
    ```bash
-   PLUGIN_SHA=$(kubectl exec -n vault deploy/vault -c vault -- sha256sum /vault/plugins/vault-plugin-secrets-github | awk '{print $1}')
-   vault plugin register -sha256="${PLUGIN_SHA}" -command="vault-plugin-secrets-github" secret github
-   vault secrets enable -path=github github
-
-   vault write github/config app_id="<APP_ID>" prv_key=@/tmp/github-app.pem
-   shred -u /tmp/github-app.pem
-
-   vault write github/permissionset/awx-github-app - << 'EOF'
-   {
-     "installation_id": <INSTALLATION_ID>,
-     "repositories": ["awx"],
-     "permissions": { "contents": "read" }
-   }
-   EOF
+   scp ~/Downloads/<your-app>.private-key.pem <user>@<AWX_VM_IP>:/tmp/github-app.pem
    ```
 
-### 14.2 Create the AppRole & Switch AWX to HTTPS
+*Verification:* Confirm `/tmp/github-app.pem` exists on the AWX VM and you have both the **App ID** and **Installation ID**.
 
-Create policy `awx-read-github` (`read` on `github/token/awx-github-app`) and AppRole `awx-github-vault-approle`. In AWX:
+### 14.2 Update `vault.yaml` for the GitHub Secrets Plugin
 
-1. Create `Vault-GitHub-Lookup` (`HashiCorp Vault Secret Lookup`, API `v1`).
-2. Create `GitHub App Ephemeral Token` (`Source Control`, Username: `x-access-token`, Password linked to `Vault-GitHub-Lookup` → `github` / `token/awx-github-app` / `token`).
-3. Update `Master-Project` to `https://github.com/<user>/<repo>.git` using `GitHub App Ephemeral Token`.
+Add `plugin_directory = "/vault/plugins"` to `vault-config`, add a `download-github-plugin` init container, and mount the shared `vault-plugins` volume:
 
-*Verification:* `vault read github/token/awx-github-app` returns a fresh `ghs_...` token and AWX Project Sync succeeds over HTTPS.
+```bash
+cd ~/vault-k3s
+
+cat << 'EOF' > vault.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vault-data
+  namespace: vault
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+  namespace: vault
+data:
+  vault.hcl: |
+    ui = true
+    disable_mlock = true
+    plugin_directory = "/vault/plugins"
+
+    storage "file" {
+      path = "/vault/file"
+    }
+
+    listener "tcp" {
+      address     = "0.0.0.0:8200"
+      tls_disable = 1
+    }
+
+    api_addr = "http://<AWX_VM_IP>:30820"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault
+  namespace: vault
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vault
+  template:
+    metadata:
+      labels:
+        app: vault
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.36
+          command: ["sh", "-c", "chown -R 100:1000 /vault/file"]
+          volumeMounts:
+            - name: vault-data
+              mountPath: /vault/file
+        - name: download-github-plugin
+          image: alpine:3.19
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              PLUGIN_VER="2.1.0"
+              wget -qO /tmp/plugin.tar.gz "https://github.com/martinbaillie/vault-plugin-secrets-github/releases/download/v${PLUGIN_VER}/vault-plugin-secrets-github_${PLUGIN_VER}_linux_amd64.tar.gz"
+              tar -xzf /tmp/plugin.tar.gz -C /vault/plugins vault-plugin-secrets-github
+              chmod 755 /vault/plugins/vault-plugin-secrets-github
+              rm -f /tmp/plugin.tar.gz
+          volumeMounts:
+            - name: vault-plugins
+              mountPath: /vault/plugins
+      containers:
+        - name: vault
+          image: hashicorp/vault:latest
+          args: ["server"]
+          ports:
+            - containerPort: 8200
+              name: http
+          env:
+            - name: VAULT_ADDR
+              value: "http://127.0.0.1:8200"
+          volumeMounts:
+            - name: vault-data
+              mountPath: /vault/file
+            - name: vault-config
+              mountPath: /vault/config
+            - name: vault-plugins
+              mountPath: /vault/plugins
+      volumes:
+        - name: vault-data
+          persistentVolumeClaim:
+            claimName: vault-data
+        - name: vault-config
+          configMap:
+            name: vault-config
+        - name: vault-plugins
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault
+  namespace: vault
+spec:
+  type: NodePort
+  selector:
+    app: vault
+  ports:
+    - name: http
+      port: 8200
+      targetPort: 8200
+      nodePort: 30820
+EOF
+```
+
+### 14.3 Roll Out Vault & Verify the Plugin Binary
+
+```bash
+kubectl apply -f ~/vault-k3s/vault.yaml
+kubectl rollout restart -n vault deploy/vault
+kubectl rollout status -n vault deploy/vault
+kubectl exec -n vault deploy/vault -c vault -- ls -lh /vault/plugins/vault-plugin-secrets-github
+vault status
+```
+
+*Verification:* Pod is `1/1 Running`, `/vault/plugins/vault-plugin-secrets-github` is executable, and `vault status` shows `Sealed: false`.
+
+### 14.4 Register & Enable the Vault GitHub Secrets Plugin
+
+```bash
+PLUGIN_SHA=$(kubectl exec -n vault deploy/vault -c vault -- sha256sum /vault/plugins/vault-plugin-secrets-github | awk '{print $1}')
+echo "$PLUGIN_SHA"
+
+vault plugin register \
+  -sha256="${PLUGIN_SHA}" \
+  -command="vault-plugin-secrets-github" \
+  secret github
+
+vault secrets enable -path=github github
+```
+
+*Verification:* `vault secrets list` shows `github/` enabled.
+
+### 14.5 Configure the Signing Key & Permission Set
+
+```bash
+vault write github/config \
+  app_id="<APP_ID>" \
+  prv_key=@/tmp/github-app.pem
+
+shred -u /tmp/github-app.pem
+
+vault write github/permissionset/awx-github-app - << 'EOF'
+{
+  "installation_id": <INSTALLATION_ID>,
+  "repositories": ["awx"],
+  "permissions": {
+    "contents": "read"
+  }
+}
+EOF
+```
+
+*Verification:* `vault read github/token/awx-github-app` returns a fresh `ghs_...` token with `contents: read`.
+
+### 14.6 Create the Scoped Policy & Isolated AppRole
+
+```bash
+vault policy write awx-read-github - << 'EOF'
+path "github/token/awx-github-app" {
+  capabilities = ["read"]
+}
+EOF
+
+vault write auth/approle/role/awx-github-vault-approle \
+  token_policies="awx-read-github" \
+  token_ttl=10m \
+  token_max_ttl=30m
+
+vault read auth/approle/role/awx-github-vault-approle/role-id
+vault write -f auth/approle/role/awx-github-vault-approle/secret-id
+```
+
+### 14.7 Configure AWX Lookup & Switch Project to HTTPS
+
+1. **Create `Vault-GitHub-Lookup`** (`Resources` → `Credentials` → `Add`):
+   * **Credential Type:** `HashiCorp Vault Secret Lookup`
+   * **Server URL:** `http://<AWX_VM_IP>:30820`
+   * **AppRole Role ID / Secret ID:** Values from Step 14.6
+   * **API Version:** **`v1`**
+   * Save and **Test** with Backend `github`, Path `token/awx-github-app`, Key Name `token`.
+2. **Create `GitHub App Ephemeral Token`** (`Resources` → `Credentials` → `Add`):
+   * **Credential Type:** `Source Control`
+   * **Username:** `x-access-token`
+   * **Password:** Click the **Key** icon → link `Vault-GitHub-Lookup` (`github` / `token/awx-github-app` / `token`) → Save.
+3. **Update `Master-Project`** (`Resources` → `Projects` → `Edit`):
+   * **Source Control URL:** `https://github.com/<your-username>/<your-repo>.git`
+   * **Source Control Credential:** `GitHub App Ephemeral Token` → Save.
+
+*Verification:* Project Sync and Inventory Sync succeed over HTTPS, and Vault logs show `auth/approle/login` followed by `github/token/awx-github-app`.
 
 > [← Back to Project Overview](./README.md)
 
 ## 15. Migrate Single-Node Vault (File) to a 3-Node Raft Cluster on K3s
 
-To add High Availability with zero data loss, we migrate Vault from a single-node `Deployment` (`storage "file"`) to a 3-node `StatefulSet` (`storage "raft"`):
+To move Vault from a single-node `Deployment` (`storage "file"`) to a 3-node High-Availability `StatefulSet` (`storage "raft"`) with zero data loss, we use `vault operator migrate` to copy all secrets engines, policies, and AppRoles into Raft storage.
 
-1. **Back up** the existing `vault-data` PVC and Kubernetes manifests, then scale `deploy/vault` to `0`.
-2. **Create** the headless `vault-internal` Service (`publishNotReadyAddresses: true`) and pre-create `pvc/data-vault-0`.
-3. **Run a one-shot `vault operator migrate` pod** copying `/vault/file` (mounted read-write so Vault can write its migration lock) into `/vault/data` (`node_id = "vault-0"`).
-4. **Deploy the 3-node `StatefulSet`** (`replicas: 3`) with `retry_join` pointing to `vault-0`, `vault-1`, and `vault-2` via `vault-internal:8200`.
-5. **Unseal** `vault-0` first, wait 5 seconds for leader election, then unseal `vault-1` and `vault-2`.
-6. **Upgrade `/usr/local/bin/vault-autounseal.sh`** to dynamically discover all Running `app=vault` pods and unseal them in order (`vault-0` first) using `flock`.
+### 15.1 Pre-Migration Checks & Full Backup
+
+```bash
+kubectl get all,pvc,cm -n vault
+vault status
+df -h /var/lib/rancher/k3s/storage
+
+PV_NAME=$(kubectl get pvc vault-data -n vault -o jsonpath='{.spec.volumeName}')
+PVC_DIR=$(kubectl get pv "$PV_NAME" -o jsonpath='{.spec.local.path}{.spec.hostPath.path}')
+echo "$PVC_DIR"
+
+mkdir -p ~/vault-file-backup
+kubectl get deploy,cm,svc,pvc -n vault -o yaml > ~/vault-file-backup/vault-k8s-backup.yaml
+sudo tar -czf ~/vault-file-backup/vault-file-data.tar.gz -C "$PVC_DIR" .
+ls -lh ~/vault-file-backup/
+```
+
+### 15.2 Stop the Single-Node Vault
+
+```bash
+kubectl scale deploy/vault -n vault --replicas=0
+kubectl get pods -n vault
+```
+
+### 15.3 Create the Headless Service & Pre-Create `data-vault-0` PVC
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault-internal
+  namespace: vault
+  labels:
+    app: vault
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: http
+      port: 8200
+      targetPort: 8200
+    - name: internal
+      port: 8201
+      targetPort: 8201
+  selector:
+    app: vault
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-vault-0
+  namespace: vault
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+```
+
+### 15.4 Run `vault operator migrate` (`file` → `raft`)
+
+> **Note:** Do not mount `/vault/file` as `readOnly: true`—Vault writes a temporary migration lock file to the source backend.
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vault-migrate
+  namespace: vault
+spec:
+  restartPolicy: Never
+  securityContext:
+    fsGroup: 1000
+  initContainers:
+    - name: fix-permissions
+      image: busybox:1.36
+      command: ["sh", "-c", "rm -rf /vault/data/* && chown -R 100:1000 /vault/data"]
+      volumeMounts:
+        - name: raft-data
+          mountPath: /vault/data
+  containers:
+    - name: migrate
+      image: hashicorp/vault:latest
+      securityContext:
+        runAsUser: 100
+        runAsGroup: 1000
+      command:
+        - sh
+        - -c
+        - |
+          cat << 'HCL' > /tmp/migrate.hcl
+          storage_source "file" {
+            path = "/vault/file"
+          }
+          storage_destination "raft" {
+            path    = "/vault/data"
+            node_id = "vault-0"
+          }
+          cluster_addr = "http://vault-0.vault-internal:8201"
+          HCL
+          vault operator migrate -config=/tmp/migrate.hcl
+      volumeMounts:
+        - name: old-file-data
+          mountPath: /vault/file
+        - name: raft-data
+          mountPath: /vault/data
+  volumes:
+    - name: old-file-data
+      persistentVolumeClaim:
+        claimName: vault-data
+    - name: raft-data
+      persistentVolumeClaim:
+        claimName: data-vault-0
+EOF
+
+kubectl logs -n vault -f vault-migrate
+kubectl delete pod vault-migrate -n vault
+```
+
+### 15.5 Update `vault-config` & Deploy the 3-Node `StatefulSet`
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+  namespace: vault
+data:
+  vault.hcl: |
+    ui = true
+    disable_mlock = true
+    plugin_directory = "/vault/plugins"
+
+    storage "raft" {
+      path = "/vault/data"
+      retry_join {
+        leader_api_addr = "http://vault-0.vault-internal:8200"
+      }
+      retry_join {
+        leader_api_addr = "http://vault-1.vault-internal:8200"
+      }
+      retry_join {
+        leader_api_addr = "http://vault-2.vault-internal:8200"
+      }
+    }
+
+    listener "tcp" {
+      address         = "0.0.0.0:8200"
+      cluster_address = "0.0.0.0:8201"
+      tls_disable     = 1
+    }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vault
+  namespace: vault
+spec:
+  serviceName: vault-internal
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: vault
+  template:
+    metadata:
+      labels:
+        app: vault
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: fix-permissions
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "chown -R 100:1000 /vault/data"]
+          volumeMounts:
+            - name: data
+              mountPath: /vault/data
+        - name: download-github-plugin
+          image: curlimages/curl:8.10.1
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              curl -fsSL -o /vault/plugins/vault-plugin-secrets-github \
+                https://github.com/martinbaillie/vault-plugin-secrets-github/releases/download/v2.3.2/vault-plugin-secrets-github-linux-amd64
+              chmod 755 /vault/plugins/vault-plugin-secrets-github
+          volumeMounts:
+            - name: vault-plugins
+              mountPath: /vault/plugins
+      containers:
+        - name: vault
+          image: hashicorp/vault:latest
+          imagePullPolicy: IfNotPresent
+          args: ["server"]
+          env:
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: VAULT_ADDR
+              value: "http://127.0.0.1:8200"
+            - name: VAULT_RAFT_NODE_ID
+              value: "$(HOSTNAME)"
+            - name: VAULT_API_ADDR
+              value: "http://$(HOSTNAME).vault-internal:8200"
+            - name: VAULT_CLUSTER_ADDR
+              value: "http://$(HOSTNAME).vault-internal:8201"
+          ports:
+            - containerPort: 8200
+              name: http
+            - containerPort: 8201
+              name: internal
+          volumeMounts:
+            - name: data
+              mountPath: /vault/data
+            - name: vault-config
+              mountPath: /vault/config
+            - name: vault-plugins
+              mountPath: /vault/plugins
+      volumes:
+        - name: vault-config
+          configMap:
+            name: vault-config
+        - name: vault-plugins
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 1Gi
+EOF
+
+kubectl get pods -n vault -w
+```
+
+### 15.6 Unseal the Cluster & Verify Quorum
+
+```bash
+kubectl exec -n vault vault-0 -- vault operator unseal '<YOUR_UNSEAL_KEY>'
+sleep 5
+kubectl exec -n vault vault-1 -- vault operator unseal '<YOUR_UNSEAL_KEY>'
+kubectl exec -n vault vault-2 -- vault operator unseal '<YOUR_UNSEAL_KEY>'
+
+vault status
+vault operator raft list-peers
+vault secrets list
+```
 
 *Verification:* `vault operator raft list-peers` lists `vault-0` (`leader`), `vault-1` (`follower`), and `vault-2` (`follower`), and `vault secrets list` shows `ldap/` and `github/` intact.
+
+### 15.7 Upgrade the Host Auto-Unseal Cron Script for Raft
+
+```bash
+sudo cp /usr/local/bin/vault-autounseal.sh /usr/local/bin/vault-autounseal.sh.bak
+
+sudo tee /usr/local/bin/vault-autounseal.sh > /dev/null << 'EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+
+export PATH="/usr/local/bin:/usr/bin:/bin"
+export KUBECONFIG="/etc/rancher/k3s/k3s.yaml"
+
+NAMESPACE="vault"
+LABEL_SELECTOR="app=vault"
+KEY_FILE="/root/.vault-unseal-key"
+LOCK_FILE="/var/run/vault-autounseal.lock"
+
+exec 9>"$LOCK_FILE"
+flock -n 9 || exit 0
+
+[[ -r "$KEY_FILE" ]] || exit 1
+UNSEAL_KEY="$(tr -d '[:space:]' < "$KEY_FILE")"
+[[ -n "$UNSEAL_KEY" ]] || exit 1
+
+mapfile -t PODS < <(
+  kubectl get pods -n "$NAMESPACE" -l "$LABEL_SELECTOR" \
+    --field-selector=status.phase=Running \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+  | sort -V
+)
+
+[[ ${#PODS[@]} -gt 0 ]] || exit 0
+
+for pod in "${PODS[@]}"; do
+  [[ -n "$pod" ]] || continue
+  kubectl exec -n "$NAMESPACE" "$pod" -- vault status >/dev/null 2>&1
+  rc=$?
+  if [[ $rc -eq 2 ]]; then
+    kubectl exec -n "$NAMESPACE" "$pod" -- vault operator unseal "$UNSEAL_KEY" >/dev/null 2>&1
+    logger -t vault-autounseal "Unsealed $pod"
+    [[ "$pod" == "vault-0" ]] && sleep 5
+  fi
+done
+EOF
+
+sudo chmod 700 /usr/local/bin/vault-autounseal.sh
+sudo /usr/local/bin/vault-autounseal.sh
+```
+
+### 15.8 Post-Migration Cleanup
+
+```bash
+kubectl delete deploy/vault -n vault
+```
 
 > [← Back to Project Overview](./README.md)
 
 ## 16. Monitor HashiCorp Vault with Prometheus and Grafana
 
-1. **Install Helm** and deploy `kube-prometheus-stack` in namespace `monitoring` with:
-   * Grafana on NodePort `30300` with a `1Gi` persistent volume.
-   * Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`, `5d` retention, `2GB` max size, and a `3Gi` PVC.
-2. **Enable Prometheus telemetry** in `cm/vault-config` (`unauthenticated_metrics_access = true`, `prometheus_retention_time = "24h"`) and restart the `StatefulSet`.
-3. **Create a `ServiceMonitor`** (`vault-raft-metrics`) targeting `svc/vault-internal` (`/v1/sys/metrics?format=prometheus`).
-4. **Import Grafana Dashboard ID `25314`** (*Vault / Overview*).
+### 16.1 Pre-Check Resources, Ports, and Vault Cluster
 
-*Verification:* Dashboard `25314` shows live **Unsealed Nodes**, **Total Nodes**, **Active Leases**, and **Response Rate**.
+```bash
+df -h / /var/lib/rancher/k3s/storage
+kubectl get svc -A | grep NodePort
+kubectl get pods,svc -n vault --show-labels
+```
+
+### 16.2 Install Helm and Set `KUBECONFIG`
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+grep -q 'KUBECONFIG=/etc/rancher/k3s/k3s.yaml' ~/.bashrc || echo 'export KUBECONFIG=/etc/rancher/k3s/k3s.yaml' >> ~/.bashrc
+```
+
+### 16.3 Deploy `kube-prometheus-stack` with Persistent Grafana & Disk-Safe Prometheus
+
+```bash
+mkdir -p ~/monitoring-k3s && cd ~/monitoring-k3s
+
+cat << 'EOF' > values.yaml
+grafana:
+  service:
+    type: NodePort
+    nodePort: 30300
+
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 1Gi
+
+prometheus:
+  prometheusSpec:
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    scrapeInterval: 30s
+    retention: 5d
+    retentionSize: "2GB"
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 3Gi
+EOF
+
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+
+helm install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+  --namespace monitoring --create-namespace \
+  -f values.yaml
+```
+
+Get the default Grafana `admin` password:
+
+```bash
+kubectl get secret -n monitoring kube-prometheus-stack-grafana \
+  -o jsonpath="{.data.admin-password}" | base64 --decode ; echo
+```
+
+### 16.4 Enable Prometheus Metrics in `cm/vault-config`
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+  namespace: vault
+data:
+  vault.hcl: |
+    ui = true
+    disable_mlock = true
+    plugin_directory = "/vault/plugins"
+
+    storage "raft" {
+      path = "/vault/data"
+      retry_join {
+        leader_api_addr = "http://vault-0.vault-internal:8200"
+      }
+      retry_join {
+        leader_api_addr = "http://vault-1.vault-internal:8200"
+      }
+      retry_join {
+        leader_api_addr = "http://vault-2.vault-internal:8200"
+      }
+    }
+
+    listener "tcp" {
+      address         = "0.0.0.0:8200"
+      cluster_address = "0.0.0.0:8201"
+      tls_disable     = 1
+      telemetry {
+        unauthenticated_metrics_access = true
+      }
+    }
+
+    telemetry {
+      prometheus_retention_time = "24h"
+      disable_hostname          = true
+    }
+EOF
+
+kubectl rollout restart statefulset/vault -n vault
+kubectl rollout status statefulset/vault -n vault
+sudo /usr/local/bin/vault-autounseal.sh
+```
+
+*Verification:* `curl -s "${VAULT_ADDR}/v1/sys/metrics?format=prometheus" | grep -E "^vault_core_(unsealed|active)"` returns `1` for `vault_core_unsealed`.
+
+### 16.5 Create the Vault `ServiceMonitor`
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vault-raft-metrics
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - vault
+  selector:
+    matchLabels:
+      app: vault
+  endpoints:
+    - port: http
+      path: /v1/sys/metrics
+      params:
+        format:
+          - prometheus
+      interval: 30s
+EOF
+```
+
+### 16.6 Import Grafana Dashboard ID `25314`
+
+1. Open Grafana (`http://<AWX_VM_IP>:30300`) and log in with `admin` and the password from Step 16.3.
+2. Go to **Dashboards** → **New** → **Import**, enter ID **`25314`** (*Vault / Overview*), select **Prometheus**, and click **Import**.
+
+*Verification:* Dashboard `25314` displays live **Unsealed Nodes**, **Total Nodes**, **Active Leases**, and **Response Rate**.
 
 > [← Back to Project Overview](./README.md)
 
 ## 17. Centralized LDAP Sign-In for Admin UIs (Vault, AWX, TARANAC & Grafana)
 
-Connect all four admin UIs to LLDAP using separate read-only bind accounts (`lldap_strict_readonly`) and dedicated admin groups:
+Connect all four management UIs to **LLDAP** using isolated read-only bind accounts (`lldap_strict_readonly`) and dedicated admin groups.
 
-* **Vault (`:30820`):** Bind account `vault_auth_bind` → Group `vault_admin_groups` → `vault-admin` policy.
-* **AWX (`:32000`):** Bind account `awx_auth_bind` → Group `awx_admins` → System Administrator (`is_superuser`).
-* **TARANAC:** Bind account `taranac_bind` → Group `taranac_admins` → Admin UI full access (`Admin group` ON).
-* **Grafana (`:30300`):** Bind account `grafana_auth_bind` → Group `grafana_admins` → Org Admin + Grafana Server Admin.
+### 17.1 Create Admin Groups & Bind Accounts in LLDAP (`http://<AWX_VM_IP>:31717`)
 
-*Verification:* Log in to each UI in an incognito browser using your LLDAP account and confirm full admin access.
+1. Create four admin groups: `vault_admin_groups`, `awx_admins`, `taranac_admins`, `grafana_admins`.
+2. Create three read-only bind users (`vault_auth_bind`, `awx_auth_bind`, `grafana_auth_bind`) and add each to **`lldap_strict_readonly`** *(TARANAC reuses `taranac_bind` from Step 11.2)*.
+3. Add your personal admin account (e.g., `lawi`) to all four admin groups.
+
+### 17.2 Configure Vault LDAP Sign-In (`auth/ldap/`)
+
+```bash
+vault login <INITIAL_ROOT_TOKEN>
+
+vault policy write vault-admin - << 'EOF'
+path "*" {
+  capabilities = ["create", "read", "update", "delete", "list", "sudo"]
+}
+EOF
+
+vault auth enable ldap
+
+vault write auth/ldap/config \
+  url="ldap://<AWX_VM_IP>:30389" \
+  binddn="uid=vault_auth_bind,ou=people,dc=lab,dc=local" \
+  bindpass="<vault-auth-bind-password>" \
+  userdn="ou=people,dc=lab,dc=local" \
+  userattr="uid" \
+  userfilter="(&(uid={{.Username}})(objectClass=person))" \
+  groupdn="ou=groups,dc=lab,dc=local" \
+  groupfilter="(&(member={{.UserDN}})(objectclass=groupOfUniqueNames))" \
+  groupattr="cn" \
+  discoverdn=false
+
+vault write auth/ldap/groups/vault_admin_groups policies=vault-admin
+```
+
+*Verification:* `vault login -method=ldap username=lawi` returns `["default" "vault-admin"]`.
+
+### 17.3 Configure AWX LDAP Sign-In
+
+In AWX (**Settings** → **Authentication** → **LDAP settings** → **Default** → **Edit**):
+
+* **LDAP Server URI:** `ldap://<AWX_VM_IP>:30389`
+* **LDAP Bind DN:** `uid=awx_auth_bind,ou=people,dc=lab,dc=local`
+* **LDAP Bind Password:** `<awx-auth-bind-password>`
+* **LDAP Start TLS:** `Off`
+* **LDAP Group Type:** `MemberDNGroupType`
+* **LDAP Require Group:** `cn=awx_admins,ou=groups,dc=lab,dc=local`
+* **LDAP User Search:** `["ou=people,dc=lab,dc=local", "SCOPE_SUBTREE", "(uid=%(user)s)"]`
+* **LDAP Group Search:** `["ou=groups,dc=lab,dc=local", "SCOPE_SUBTREE", "(objectClass=groupOfUniqueNames)"]`
+* **LDAP Group Type Parameters:** `{"member_attr": "member", "name_attr": "cn"}`
+* **LDAP User Attribute Map:** `{"first_name": "givenName", "last_name": "sn", "email": "mail"}`
+* **LDAP User Flags By Group:** `{"is_superuser": ["cn=awx_admins,ou=groups,dc=lab,dc=local"]}`
+* **LDAP Organization Map:** `{"NetworkAutomation": {"admins": "cn=awx_admins,ou=groups,dc=lab,dc=local", "users": true}}`
+
+### 17.4 Enable TARANAC Admin UI Sign-In
+
+1. In **TARANAC → Settings → LDAP → `LLDAP Lab` → Edit**, add `cn=taranac_admins,ou=groups,dc=lab,dc=local` under **Selective Group Sync**, save, and click **Sync Now**.
+2. In **INFRASTRUCTURE → Identity → Groups**, open `taranac_admins`, toggle **Admin group** ON, and save *(leave it OFF on `netadmins`)*.
+
+### 17.5 Configure Grafana LDAP Sign-In (Helm Upgrade)
+
+```bash
+cd ~/monitoring-k3s
+
+cat << 'EOF' > values.yaml
+grafana:
+  service:
+    type: NodePort
+    nodePort: 30300
+
+  persistence:
+    enabled: true
+    storageClassName: local-path
+    size: 1Gi
+
+  grafana.ini:
+    auth.ldap:
+      enabled: true
+      config_file: /etc/grafana/ldap.toml
+      allow_sign_up: true
+
+  ldap:
+    enabled: true
+    config: |
+      [[servers]]
+      host = "lldap.lldap.svc.cluster.local"
+      port = 3890
+      use_ssl = false
+      start_tls = false
+      ssl_skip_verify = false
+
+      bind_dn = "uid=grafana_auth_bind,ou=people,dc=lab,dc=local"
+      bind_password = """<grafana-auth-bind-password>"""
+
+      search_filter = "(uid=%s)"
+      search_base_dns = ["ou=people,dc=lab,dc=local"]
+
+      [servers.attributes]
+      name = "givenName"
+      surname = "sn"
+      username = "uid"
+      member_of = "memberOf"
+      email = "mail"
+
+      [[servers.group_mappings]]
+      group_dn = "cn=grafana_admins,ou=groups,dc=lab,dc=local"
+      org_role = "Admin"
+      grafana_admin = true
+
+prometheus:
+  prometheusSpec:
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    scrapeInterval: 30s
+    retention: 5d
+    retentionSize: "2GB"
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 3Gi
+EOF
+
+helm upgrade kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+  --namespace monitoring -f values.yaml
+
+kubectl rollout status deployment/kube-prometheus-stack-grafana -n monitoring
+```
+
+*Verification:* Log in to all four UIs in an incognito browser using your LLDAP account and confirm full admin access.
 
 > [← Back to Project Overview](./README.md)
 
 ## 18. Monitor Ansible AWX with Prometheus and Grafana
 
-1. In AWX, create a local **`prometheus-metrics`** user with type **`System Auditor`** and generate a **`Read`** token.
-2. Save the token in a Kubernetes `Secret` (`awx-metrics-token`, key `token`) in namespace `monitoring`.
-3. Create a `ServiceMonitor` (`awx-metrics`) targeting `svc/awx-demo-service` in namespace `awx` (`app.kubernetes.io/component: awx`, `app.kubernetes.io/part-of: awx-demo`, port `http`, path `/api/v2/metrics/`) with Bearer token auth.
-4. Import Grafana Dashboard ID **`12609`** (*Ansible AWX*).
+### 18.1 Basic Pre-Checks
 
-*Verification:* `up{service="awx-demo-service"}` returns `1` in Grafana Explore and Dashboard `12609` displays live AWX job counts and capacity.
+```bash
+kubectl get pods,svc -n awx
+kubectl get pods -n monitoring
+kubectl get prometheus -n monitoring -o jsonpath='{.items[0].spec.serviceMonitorSelector}{"\n"}'
+```
+
+### 18.2 Create a Read-Only Metrics User & Token in AWX
+
+1. In AWX (**Access** → **Users** → **Add**), create a local user:
+   * **Username:** `prometheus-metrics`
+   * **User Type:** **`System Auditor`** *(required—Normal Users get `403 Forbidden` on `/api/v2/metrics/`)*
+   * **Organization:** `NetworkAutomation`
+2. Open `prometheus-metrics` → **Tokens** → **Add**, set **Scope** to **`Read`**, and copy `<AWX_METRICS_TOKEN>`.
+
+### 18.3 Test the AWX Metrics Endpoint
+
+```bash
+curl -s -H "Authorization: Bearer <AWX_METRICS_TOKEN>" \
+  http://<AWX_VM_IP>:32000/api/v2/metrics/ | head -n 20
+```
+
+### 18.4 Store the AWX Token in a Kubernetes Secret
+
+```bash
+kubectl create secret generic awx-metrics-token \
+  -n monitoring \
+  --from-literal=token='<AWX_METRICS_TOKEN>'
+```
+
+### 18.5 Check the AWX Service Labels and Port Name
+
+```bash
+kubectl get svc awx-demo-service -n awx \
+  -o jsonpath='{.metadata.labels}{"\n"}{.spec.ports[*].name}{"\n"}'
+```
+
+### 18.6 Create the `awx-metrics` `ServiceMonitor`
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: awx-metrics
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - awx
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: awx
+      app.kubernetes.io/part-of: awx-demo
+  endpoints:
+    - port: http
+      path: /api/v2/metrics/
+      interval: 30s
+      authorization:
+        type: Bearer
+        credentials:
+          name: awx-metrics-token
+          key: token
+EOF
+```
+
+### 18.7 Verify Live Metrics & Import Grafana Dashboard `12609`
+
+1. Wait 30–60 seconds, then verify in **Grafana → Explore → Prometheus** by running `up{service="awx-demo-service"}` (returns `1`) and `awx_status_total`.
+2. Go to **Dashboards** → **New** → **Import**, enter ID **`12609`** (*Ansible AWX*), select **Prometheus**, and click **Import**.
+
+*Verification:* Dashboard `12609` displays live AWX job totals, capacity usage, active sessions, and managed hosts.
 
 > [← Back to Project Overview](./README.md)
 
 ## 19. Monitor Cisco and Juniper Routers via SNMPv3 (Prometheus & Grafana)
 
-1. **Configure SNMPv3 (`authPriv` SHA / AES-128)** on `CR1` (`192.168.50.186`), `CR2` (`192.168.50.103`), and `JR1` (`192.168.50.200`) using user `prom-snmp` (restricted by `SNMP-RO-ACL` on Cisco IOS).
-2. **Verify** with `snmpwalk -v3 -l authPriv -u prom-snmp -a SHA -A '<AUTH_PASS>' -x AES -X '<PRIV_PASS>' <ROUTER_IP> 1.3.6.1.2.1.1.1.0`.
-3. **Store credentials** in Kubernetes Secret `snmp-v3-auth` (`snmp-auth.yml`) and create `ConfigMap` `snmp-custom-modules` (`routing-mib.yml` for `sysUpTime`, `sysName`, `bgpPeerState`, and `ospfNbrState`).
-4. **Deploy `prometheus-snmp-exporter` (v0.31.0)** via Helm mounting both `snmp-custom-modules` and `snmp-v3-auth` alongside `/etc/snmp_exporter/snmp.yml`.
-5. **Import** the custom **Network Devices (SNMPv3)** dashboard into Grafana.
+### 19.1 Basic Pre-Checks
 
-*Verification:* **Devices Up** shows `3`, **Router Uptime** lists `CR1`, `CR2`, and `JR1`, and the interface table displays live `UP`/`DOWN` status.
+```bash
+kubectl get pods -n monitoring
+
+for ip in 192.168.50.186 192.168.50.103 192.168.50.200; do
+  ping -c 2 -W 1 "$ip" > /dev/null && echo "$ip: REACHABLE" || echo "$ip: UNREACHABLE"
+done
+
+sudo apt update && sudo apt install -y snmp
+```
+
+### 19.2 Configure SNMPv3 (`authPriv`) on Target Routers
+
+#### Cisco IOS (`CR1` `192.168.50.186` and `CR2` `192.168.50.103`)
+
+```ios
+configure terminal
+
+ip access-list standard SNMP-RO-ACL
+ permit <AWX_VM_IP>
+!
+snmp-server view PROM-VIEW iso included
+snmp-server group PROM-RO v3 priv read PROM-VIEW access SNMP-RO-ACL
+snmp-server user prom-snmp PROM-RO v3 auth sha <AUTH_PASS> priv aes 128 <PRIV_PASS> access SNMP-RO-ACL
+
+end
+write memory
+```
+
+#### Juniper Junos (`JR1` `192.168.50.200`)
+
+```junos
+configure
+
+set snmp v3 usm local-engine user prom-snmp authentication-sha authentication-password "<AUTH_PASS>"
+set snmp v3 usm local-engine user prom-snmp privacy-aes128 privacy-password "<PRIV_PASS>"
+set snmp v3 vacm security-to-group security-model usm security-name prom-snmp group PROM-RO
+set snmp v3 vacm access group PROM-RO default-context-prefix security-model usm security-level privacy read-view PROM-VIEW
+set snmp view PROM-VIEW oid .1 include
+
+commit and-quit
+```
+
+### 19.3 Test SNMPv3 Directly from the K3s Host
+
+```bash
+for ip in 192.168.50.186 192.168.50.103 192.168.50.200; do
+  echo "=== $ip ==="
+  snmpwalk -v3 -l authPriv -u prom-snmp \
+    -a SHA -A '<AUTH_PASS>' \
+    -x AES -X '<PRIV_PASS>' \
+    "$ip" 1.3.6.1.2.1.1.1.0
+done
+```
+
+### 19.4 Store SNMPv3 Credentials in a Kubernetes `Secret`
+
+```bash
+mkdir -p ~/monitoring-k3s && cd ~/monitoring-k3s
+
+cat << 'EOF' > snmp-auth.yml
+auths:
+  router_v3:
+    version: 3
+    security_level: authPriv
+    username: prom-snmp
+    auth_protocol: SHA
+    password: "<AUTH_PASS>"
+    priv_protocol: AES
+    priv_password: "<PRIV_PASS>"
+EOF
+
+kubectl create secret generic snmp-v3-auth -n monitoring \
+  --from-file=snmp-auth.yml --dry-run=client -o yaml | kubectl apply -f -
+
+rm -f snmp-auth.yml
+```
+
+### 19.5 Create the Custom `routing_mib` `ConfigMap`
+
+> **Version Note:** `snmp_exporter` v0.31.0 requires `type: InetAddressIPv4` (not `IpAddress`) for IPv4 table indexes.
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: snmp-custom-modules
+  namespace: monitoring
+data:
+  routing-mib.yml: |
+    modules:
+      routing_mib:
+        walk:
+          - 1.3.6.1.2.1.1.3
+          - 1.3.6.1.2.1.1.5
+          - 1.3.6.1.2.1.15.3.1.2
+          - 1.3.6.1.2.1.14.10.1.6
+        metrics:
+          - name: sysUpTime
+            oid: 1.3.6.1.2.1.1.3
+            type: gauge
+          - name: sysName
+            oid: 1.3.6.1.2.1.1.5
+            type: DisplayString
+          - name: bgpPeerState
+            oid: 1.3.6.1.2.1.15.3.1.2
+            type: gauge
+            indexes:
+              - labelname: bgpPeerRemoteAddr
+                type: InetAddressIPv4
+          - name: ospfNbrState
+            oid: 1.3.6.1.2.1.14.10.1.6
+            type: gauge
+            indexes:
+              - labelname: ospfNbrIpAddr
+                type: InetAddressIPv4
+              - labelname: ospfNbrAddressLessIndex
+                type: gauge
+EOF
+```
+
+### 19.6 Deploy `prometheus-snmp-exporter` with Helm
+
+```bash
+cd ~/monitoring-k3s
+
+cat << 'EOF' > snmp-values.yaml
+extraArgs:
+  - "--config.file=/etc/snmp_exporter/snmp.yml"
+  - "--config.file=/etc/snmp_exporter/custom/routing-mib.yml"
+  - "--config.file=/etc/snmp_exporter/auth/snmp-auth.yml"
+
+extraConfigmapMounts:
+  - name: snmp-custom-modules
+    mountPath: /etc/snmp_exporter/custom
+    configMap: snmp-custom-modules
+    readOnly: true
+
+extraSecretMounts:
+  - name: snmp-v3-auth
+    mountPath: /etc/snmp_exporter/auth
+    secretName: snmp-v3-auth
+    readOnly: true
+
+serviceMonitor:
+  enabled: true
+  namespace: monitoring
+  interval: 60s
+  scrapeTimeout: 30s
+  selector:
+    release: kube-prometheus-stack
+  module:
+    - if_mib
+    - routing_mib
+  auth:
+    - router_v3
+  params:
+    - name: cisco-186
+      target: 192.168.50.186
+    - name: cisco-103
+      target: 192.168.50.103
+    - name: junos-200
+      target: 192.168.50.200
+  selfMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+EOF
+
+helm upgrade --install snmp-exporter prometheus-community/prometheus-snmp-exporter \
+  -n monitoring -f snmp-values.yaml
+```
+
+### 19.7 Verify Live Scrapes & Prometheus Ingestion
+
+```bash
+kubectl run prom-snmp-check --rm -i -q --restart=Never --image=curlimages/curl -n monitoring -- \
+  sh -c 'curl -sS "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090/api/v1/query?query=sysName"; echo; sleep 1' 2>/dev/null \
+  | grep -m1 '^{' \
+  | python3 -c 'import sys, json
+for r in json.load(sys.stdin)["data"]["result"]:
+    m = r["metric"]
+    print("{:<16} {:<20} value={}".format(m.get("instance",""), m.get("sysName",""), r["value"][1]))'
+```
+
+*Verification:* All three routers (`192.168.50.186`, `192.168.50.103`, `192.168.50.200`) appear with their hostname and `value=1`.
+
+### 19.8 Import the Grafana Dashboard (`network-devices-snmpv3.json`)
+
+In Grafana (`http://<AWX_VM_IP>:30300`) → **Dashboards** → **New** → **Import**, import your `network-devices-snmpv3.json` dashboard (tracking **Devices Up**, **Admin-Up / Oper-Down Interfaces**, **BGP Peers Established**, **OSPF Neighbors Full**, **Router Uptime**, **64-bit Traffic**, **Errors & Discards**, and **Interface Operational Status**).
 
 > [← Back to Project Overview](./README.md)
 
