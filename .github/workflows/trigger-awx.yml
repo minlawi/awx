@@ -8,11 +8,15 @@ on:
       - 'inventory/**'
       - 'policies/**'
       - 'site.yml'
-      - 'ansible.cfg'
+
+concurrency:
+  group: awx-deploy-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   trigger:
     runs-on: self-hosted
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -22,14 +26,18 @@ jobs:
 
       - name: OPA Policy Check (Loopback, IPv4 & Duplicate IPs)
         run: |
+          set -euo pipefail
           HOSTS_TMP=$(mktemp /tmp/hosts.ini.XXXXXX.yml)
           trap 'rm -f "$HOSTS_TMP"' EXIT
           {
             echo "hosts_ini_ips:"
-            grep -v '^\s*#' inventory/hosts.ini | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sed 's/^/  - /' || true
+            grep -v '^\s*#' inventory/hosts.ini \
+              | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' \
+              | sed 's/^/  - /' || true
           } > "$HOSTS_TMP"
 
-          conftest test --combine -p policies/ "$HOSTS_TMP" $(find inventory -name '*.yml' -o -name '*.yaml')
+          mapfile -t INV_FILES < <(find inventory -type f \( -name '*.yml' -o -name '*.yaml' \))
+          conftest test --combine -p policies/ "$HOSTS_TMP" "${INV_FILES[@]}"
 
       - name: Detect changed features and launch AWX
         env:
@@ -50,160 +58,161 @@ jobs:
           BG_SOURCE_ID: 23
           BG_TEMPLATE_ID: 21
         run: |
+          set -euo pipefail
+          AWX_URL="${AWX_URL%/}"
+
           # 1. Determine accurate git diff range across multi-commit pushes/merges
-          if [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+          if [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]] \
+             && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
             DIFF_BASE="$EVENT_BEFORE"
           else
             DIFF_BASE="HEAD~1"
           fi
 
-          ALL_CHANGED=$(git diff --name-only "$DIFF_BASE" "$EVENT_SHA" || true)
-          ACTIVE_CHANGED=$(git diff --name-only --diff-filter=ACMRT "$DIFF_BASE" "$EVENT_SHA" || true)
+          mapfile -t ALL_CHANGED < <(git diff --name-only "$DIFF_BASE" "$EVENT_SHA")
+          mapfile -t ACTIVE_CHANGED < <(git diff --name-only --diff-filter=ACMRT "$DIFF_BASE" "$EVENT_SHA")
 
-          CHANGED_FILES=$(echo "$ACTIVE_CHANGED" \
-            | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' || true)
-          TAGS=$(echo "$CHANGED_FILES" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
+          # Sync inventory whenever any file under inventory/ changes (AWX caches host_vars in Postgres)
+          NEED_INV_SYNC=false
+          NEED_PROJ_SYNC=false
+          for f in "${ALL_CHANGED[@]}"; do
+            [[ "$f" == inventory/* ]] && NEED_INV_SYNC=true
+            [[ "$f" =~ ^(playbooks/|inventory/|site\.yml$) ]] && NEED_PROJ_SYNC=true
+          done
 
-          # Sync inventory whenever any file under inventory/ changes (hosts.ini, group_vars, or host_vars),
-          # because AWX caches host_vars in Postgres and only refreshes them on Inventory Source sync.
-          NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^inventory/' || true)
-          NEED_PROJ_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(playbooks/|inventory/|site\.yml$|ansible\.cfg$)' || true)
+          GLOBAL_CHANGE=false
+          declare -A ALL_TAGS_MAP=()
+          declare -A HOST_TAG_SETS=()
+          for f in "${ACTIVE_CHANGED[@]}"; do
+            [[ "$f" == *.yml ]] || continue
+            base="${f##*/}"
+            tag="${base%.yml}"
 
-          if [ -z "$TAGS" ] && [ -z "$NEED_INV_SYNC" ] && [ -z "$NEED_PROJ_SYNC" ]; then
+            if [[ "$f" =~ ^(playbooks/|inventory/group_vars/all/) ]]; then
+              GLOBAL_CHANGE=true
+              ALL_TAGS_MAP["$tag"]=1
+            elif [[ "$f" =~ ^inventory/host_vars/([^/]+)/ ]]; then
+              ALL_TAGS_MAP["$tag"]=1
+              HOST_TAG_SETS["${BASH_REMATCH[1]}"]+="${tag}"$'\n'
+            fi
+          done
+
+          if [[ ${#ALL_TAGS_MAP[@]} -eq 0 && "$NEED_INV_SYNC" == false && "$NEED_PROJ_SYNC" == false ]]; then
             echo "No playbook, inventory, or config changes detected. Skipping AWX."
             exit 0
           fi
 
-          # Helper: Authenticated AWX API call
+          # --- Helpers ---
           awx_api() {
-            curl -fsS -H "Authorization: Bearer ${AWX_TOKEN}" "$@"
+            curl -fsS --connect-timeout 5 --max-time 30 \
+              -H "Authorization: Bearer ${AWX_TOKEN}" "$@"
           }
 
-          # Helper: Trigger an AWX sync and poll until completion (max 120s)
-          sync_and_wait() {
-            local resource="$1" id="$2" poll_path="$3" label="$4"
-            local update_id status
-
-            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" | jq -r '.project_update // .inventory_update // .id')
-
-            for _ in $(seq 1 40); do
-              status=$(awx_api "${AWX_URL}/api/v2/${poll_path}/${update_id}/" | jq -r '.status')
-              echo "${label} #${update_id}: ${status}"
-              case "$status" in
+          poll_awx() {
+            local endpoint="$1" label="$2" max_attempts="$3"
+            POLL_STATUS=""
+            for ((i = 1; i <= max_attempts; i++)); do
+              POLL_STATUS=$(awx_api "${AWX_URL}/api/v2/${endpoint}" | jq -r '.status // empty') || POLL_STATUS="api_error"
+              echo "${label}: ${POLL_STATUS}"
+              case "$POLL_STATUS" in
                 successful) return 0 ;;
-                failed|error|canceled) exit 1 ;;
+                failed|error|canceled) return 1 ;;
               esac
               sleep 3
             done
-            echo "${label} #${update_id} timed out (last status: ${status})"
-            exit 1
+            echo "${label} timed out (last status: ${POLL_STATUS})"
+            return 1
           }
 
-          # Helper: Post AWX job result directly to Slack (if SLACK_WEBHOOK_URL is configured)
+          sync_and_wait() {
+            local resource="$1" id="$2" poll_path="$3" label="$4" update_id
+            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" \
+              | jq -r '.project_update // .inventory_update // .id')
+            poll_awx "${poll_path}/${update_id}/" "${label} #${update_id}" 40
+          }
+
           notify_slack() {
             local job_id="$1" status="$2" tags="$3" limit="$4"
-            [ -n "${SLACK_WEBHOOK_URL:-}" ] || return 0
-            local icon="✅"
-            [ "$status" = "successful" ] || icon="❌"
-            local text msg
+            [[ -n "${SLACK_WEBHOOK_URL:-}" ]] || return 0
+            local icon="✅" text msg
+            [[ "$status" == "successful" ]] || icon="❌"
             printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/playbook/%s' \
-              "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "${AWX_URL%/}" "$job_id"
+              "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "$AWX_URL" "$job_id"
             msg=$(jq -nc --arg text "$text" '{text: $text}')
-            curl -fsS -o /dev/null -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
+            curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null \
+              -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
           }
 
-          # Helper: Launch AWX job template, wait for completion, and notify Slack
           launch_awx() {
-            local tags="$1" limit="$2" payload launch_resp job_id job_status=""
-            if [ -n "$limit" ]; then
-              payload="{\"job_tags\": \"${tags}\", \"limit\": \"${limit}\"}"
-              echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ${limit}"
-            else
-              payload="{\"job_tags\": \"${tags}\"}"
-              echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ALL"
-            fi
+            local tags="$1" limit="$2" payload job_id rc=0
+            payload=$(jq -nc --arg tags "$tags" --arg limit "$limit" \
+              'if $limit != "" then {job_tags: $tags, limit: $limit} else {job_tags: $tags} end')
 
-            launch_resp=$(awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
-              -H "Content-Type: application/json" \
-              -d "$payload")
-            job_id=$(echo "$launch_resp" | jq -r '.job // .id')
+            echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ${limit:-ALL}"
+            job_id=$(awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
+              -H "Content-Type: application/json" -d "$payload" | jq -r '.job // .id')
             echo "Launched AWX Job #${job_id}"
 
-            for _ in $(seq 1 60); do
-              job_status=$(awx_api "${AWX_URL}/api/v2/jobs/${job_id}/" | jq -r '.status')
-              echo "Job #${job_id}: ${job_status}"
-              case "$job_status" in
-                successful)
-                  notify_slack "$job_id" "$job_status" "$tags" "$limit"
-                  return 0
-                  ;;
-                failed|error|canceled)
-                  notify_slack "$job_id" "$job_status" "$tags" "$limit"
-                  exit 1
-                  ;;
-              esac
-              sleep 3
-            done
-            notify_slack "$job_id" "${job_status:-timed_out}" "$tags" "$limit"
-            echo "Job #${job_id} timed out (last status: ${job_status})"
-            exit 1
+            poll_awx "jobs/${job_id}/" "Job #${job_id}" 60 || rc=$?
+            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit"
+            return "$rc"
           }
 
-          # 2. Probe control plane (Vault, TARANAC, LLDAP)
+          # 2. Probe control plane in parallel (Vault, TARANAC, LLDAP)
           case "$VAULT_ADDR" in
             http://*|https://*) VAULT_BASE="${VAULT_ADDR%/}" ;;
             *) VAULT_BASE="http://${VAULT_ADDR%/}" ;;
           esac
-          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "${VAULT_BASE}/v1/sys/health?standbyok=true" || true)
-          nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
-          nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
 
-          # 3. Select Normal vs. Break-Glass path
-          if [ "$VAULT_HTTP" = "200" ] && [ "$TARANAC_UP" = "true" ] && [ "$LLDAP_UP" = "true" ]; then
+          PROBE_DIR=$(mktemp -d)
+          trap 'rm -rf "$PROBE_DIR"' EXIT
+          (curl -s -o /dev/null -w "%{http_code}" --max-time 3 "${VAULT_BASE}/v1/sys/health?standbyok=true" || true) > "$PROBE_DIR/vault" &
+          (nc -z -w 2 "$TARANAC_IP" 49 2>/dev/null && echo true || echo false) > "$PROBE_DIR/taranac" &
+          (nc -z -w 2 "$LLDAP_IP" "$LLDAP_PORT" 2>/dev/null && echo true || echo false) > "$PROBE_DIR/lldap" &
+          wait
+
+          VAULT_HTTP=$(<"$PROBE_DIR/vault")
+          TARANAC_UP=$(<"$PROBE_DIR/taranac")
+          LLDAP_UP=$(<"$PROBE_DIR/lldap")
+
+          # 3. Select Primary vs. Break-Glass lane
+          if [[ "$VAULT_HTTP" == "200" && "$TARANAC_UP" == "true" && "$LLDAP_UP" == "true" ]]; then
             echo "Control plane healthy -> Primary (Project ${NORMAL_PROJECT_ID}, Source ${NORMAL_SOURCE_ID}, Template ${NORMAL_TEMPLATE_ID})"
             LANE_NAME="Primary"
-            PROJECT_ID="${NORMAL_PROJECT_ID}"
-            SOURCE_ID="${NORMAL_SOURCE_ID}"
-            TEMPLATE_ID="${NORMAL_TEMPLATE_ID}"
+            PROJECT_ID="$NORMAL_PROJECT_ID"
+            SOURCE_ID="$NORMAL_SOURCE_ID"
+            TEMPLATE_ID="$NORMAL_TEMPLATE_ID"
           else
             echo "::warning::Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
             LANE_NAME="Break-Glass"
-            PROJECT_ID="${BG_PROJECT_ID}"
-            SOURCE_ID="${BG_SOURCE_ID}"
-            TEMPLATE_ID="${BG_TEMPLATE_ID}"
+            PROJECT_ID="$BG_PROJECT_ID"
+            SOURCE_ID="$BG_SOURCE_ID"
+            TEMPLATE_ID="$BG_TEMPLATE_ID"
           fi
 
           # 4. Sync Project -> Conditional Inventory Sync -> Selective Job Launch
           sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
 
-          if [ -n "$NEED_INV_SYNC" ]; then
+          if [[ "$NEED_INV_SYNC" == true ]]; then
             sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
           else
             echo "No inventory changes. Skipping Inventory sync."
           fi
 
-          if [ -z "$TAGS" ]; then
-            echo "Sync-only change (hosts.ini, vendor group_vars, site.yml, or ansible.cfg). Skipping Job Template launch."
+          if [[ ${#ALL_TAGS_MAP[@]} -eq 0 ]]; then
+            echo "Sync-only change (hosts.ini, vendor group_vars, or site.yml). Skipping Job Template launch."
             exit 0
           fi
 
-          GLOBAL_CHANGES=$(echo "$CHANGED_FILES" | grep -E '^(playbooks/|inventory/group_vars/)' || true)
-          if [ -n "$GLOBAL_CHANGES" ]; then
+          if [[ "$GLOBAL_CHANGE" == true ]]; then
+            TAGS=$(printf '%s\n' "${!ALL_TAGS_MAP[@]}" | sort | paste -sd, -)
             launch_awx "$TAGS" ""
           else
-            # Group hosts sharing the same changed tag set into a single AWX job (leverages forks=25)
+            # Group hosts sharing the same changed tag set into a single AWX job
             declare -A TAG_GROUPS=()
-            HOSTS=$(echo "$CHANGED_FILES" | grep -E '^inventory/host_vars/[^/]+/' | cut -d'/' -f3 | sort -u)
-            for host in $HOSTS; do
-              HOST_TAGS=$(echo "$CHANGED_FILES" \
-                | grep -E "^inventory/host_vars/${host}/.*\.yml$" \
-                | xargs -r -n1 basename \
-                | sed 's/\.yml$//' \
-                | sort -u \
-                | paste -sd, -)
-              if [ -n "$HOST_TAGS" ]; then
-                TAG_GROUPS["$HOST_TAGS"]="${TAG_GROUPS["$HOST_TAGS"]:+${TAG_GROUPS["$HOST_TAGS"]},}${host}"
-              fi
+            for host in $(printf '%s\n' "${!HOST_TAG_SETS[@]}" | sort); do
+              host_tags=$(printf '%s' "${HOST_TAG_SETS[$host]}" | sort -u | paste -sd, -)
+              TAG_GROUPS["$host_tags"]+="${TAG_GROUPS[$host_tags]:+,}${host}"
             done
             for tag_set in "${!TAG_GROUPS[@]}"; do
               launch_awx "$tag_set" "${TAG_GROUPS[$tag_set]}"
