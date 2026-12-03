@@ -2496,3 +2496,318 @@ commit and-quit
   * *1st Try:* **Passed** on first attempt via `breakglass_job_template` using local break-glass credentials across all routers.
 
 > [← Back to Project Overview](./README.md)
+
+## 21. Centralized Network Syslog with Vector and Grafana Loki
+
+To view real-time router logs (interface flaps, BGP/OSPF events, config changes, and AWX logins) inside Grafana without filling up a small lab disk, we deploy **Grafana Loki** in lightweight `SingleBinary` mode with strict **24-hour log retention** (`1Gi` PVC) and **Vector** as the syslog collector.
+
+> **Why Vector?** Legacy Cisco IOS routers send non-standard syslog headers (sequence numbers and colons) that strict RFC 5424 collectors often drop. Vector accepts raw UDP/TCP syslog, extracts hostnames and vendors cleanly with a few lines of VRL (Vector Remap Language), and pushes directly to Loki.
+
+### 21.1 Pre-Checks & Disk Space Cleanup
+
+Keep the root filesystem below K3s's `85%` garbage-collection threshold before deploying new pods:
+
+```bash
+df -h /
+kubectl get pods -n monitoring
+helm version --short
+kubectl get sc
+```
+
+If `/` is above `80%`, safely reclaim old Podman build caches (from building the custom AWX EE) and system journals—this does **not** touch your pinned K3s images:
+
+```bash
+sudo journalctl --vacuum-size=100M
+sudo apt clean
+sudo podman system prune -a --volumes -f
+df -h /
+```
+
+### 21.2 Deploy Grafana Loki (24-Hour Retention, `1Gi` Storage)
+
+Create `loki-values.yaml` with the **Compactor** enabled so Loki automatically deletes log chunks older than 24 hours:
+
+```bash
+mkdir -p ~/monitoring-k3s && cd ~/monitoring-k3s
+
+cat << 'EOF' > loki-values.yaml
+deploymentMode: SingleBinary
+
+loki:
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  limits_config:
+    retention_period: 24h
+  compactor:
+    working_directory: /var/loki/compactor
+    compaction_interval: 10m
+    retention_enabled: true
+    retention_delete_delay: 2h
+    retention_delete_worker_count: 150
+    delete_request_store: filesystem
+
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    size: 1Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+read:
+  replicas: 0
+write:
+  replicas: 0
+backend:
+  replicas: 0
+gateway:
+  enabled: false
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+test:
+  enabled: false
+lokiCanary:
+  enabled: false
+EOF
+
+helm repo add grafana https://grafana.github.io/helm-charts
+helm repo update
+
+helm upgrade --install loki grafana/loki \
+  --namespace monitoring \
+  -f loki-values.yaml
+```
+
+*Verification:* Run `kubectl -n monitoring get pods,pvc,svc -l app.kubernetes.io/name=loki` and confirm `loki-0` is `Running`, the `1Gi` PVC is `Bound`, and the `loki` service is listening on port `3100`.
+
+### 21.3 Deploy Vector Syslog Collector
+
+Deploy Vector listening on NodePort `30514` (UDP/TCP) with `externalTrafficPolicy: Local` (preserves real router source IPs) and a VRL transform that extracts Cisco IOS hostnames and tags logs by vendor (`cisco_ios` vs. `juniper_junos`):
+
+```bash
+cat << 'EOF' > vector-syslog.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-config
+  namespace: monitoring
+data:
+  vector.yaml: |
+    sources:
+      syslog_udp:
+        type: socket
+        address: 0.0.0.0:514
+        mode: udp
+      syslog_tcp:
+        type: socket
+        address: 0.0.0.0:514
+        mode: tcp
+
+    transforms:
+      parse_network_syslog:
+        type: remap
+        inputs:
+          - syslog_udp
+          - syslog_tcp
+        source: |
+          raw = string!(.message)
+          source_ip = string(.host) ?? "unknown"
+
+          parsed, err = parse_syslog(raw)
+
+          if err == null {
+            .device = string(parsed.hostname) ?? source_ip
+            .severity = string(parsed.severity) ?? "info"
+            .message = string(parsed.message) ?? raw
+          } else {
+            # Extract Cisco IOS hostname when logging origin-id hostname is set
+            cisco_host = parse_regex(raw, r'^<\d+>\d+:\s+(?P<host>[A-Za-z0-9._-]+):\s+\*?') ?? {}
+            .device = string(cisco_host.host) ?? source_ip
+            .severity = "info"
+            .message = raw
+          }
+
+          if match(raw, r'%[A-Z0-9_]+-\d-[A-Z0-9_]+:') {
+            .vendor = "cisco_ios"
+          } else if match(raw, r'(mgd|rpd|chassisd|sshd|mib2d|UI_COMMIT|UI_CMDLINE_READ_LINE)') {
+            .vendor = "juniper_junos"
+          } else {
+            .vendor = "other"
+          }
+
+    sinks:
+      loki_out:
+        type: loki
+        inputs:
+          - parse_network_syslog
+        endpoint: http://loki.monitoring.svc.cluster.local:3100
+        encoding:
+          codec: text
+        labels:
+          job: "network-syslog"
+          device: "{{ device }}"
+          vendor: "{{ vendor }}"
+          severity: "{{ severity }}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector-syslog
+  namespace: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vector-syslog
+  template:
+    metadata:
+      labels:
+        app: vector-syslog
+    spec:
+      containers:
+        - name: vector
+          image: timberio/vector:0.42.0-alpine
+          args: ["--config", "/etc/vector/vector.yaml"]
+          ports:
+            - name: syslog-udp
+              containerPort: 514
+              protocol: UDP
+            - name: syslog-tcp
+              containerPort: 514
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vector
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: vector-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vector-syslog
+  namespace: monitoring
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    app: vector-syslog
+  ports:
+    - name: syslog-udp
+      port: 514
+      targetPort: 514
+      nodePort: 30514
+      protocol: UDP
+    - name: syslog-tcp
+      port: 514
+      targetPort: 514
+      nodePort: 30514
+      protocol: TCP
+EOF
+
+kubectl apply -f vector-syslog.yaml
+```
+
+*Verification:* Run `kubectl -n monitoring logs deploy/vector-syslog --tail=20` and confirm `Healthcheck passed` for `loki_out`.
+
+### 21.4 Add Loki in Grafana & Send a Test Log
+
+1. In Grafana (`http://<AWX_VM_IP>:30300`), go to **Connections** → **Data sources** → **Add data source** → **Loki**.
+2. Set **Connection URL** to `http://loki.monitoring.svc.cluster.local:3100` and click **Save & test**.
+3. Send a test syslog packet from the K3s host:
+   ```bash
+   echo '<189>102: CR1-CORE-SG: *Dec  3 11:25:00.000: %SYS-5-CONFIG_I: Configured from console by vty0' > /dev/udp/127.0.0.1/30514
+   ```
+
+*Verification:* Open **Grafana → Explore**, switch the top-left data source dropdown to **Loki**, and run `{job="network-syslog"}`. Confirm the test line appears with `vendor="cisco_ios"` and `device="CR1-CORE-SG"`.
+
+### 21.5 Configure Syslog on Cisco IOS & Juniper Junos
+
+#### Cisco IOS (`CR1-CORE-SG` and `CR2-CORE-SG`)
+
+Enable syslog forwarding, include the router hostname in every packet, and turn on SSH login + config command auditing so AWX runs are logged:
+
+```ios
+configure terminal
+
+logging host <AWX_VM_IP> transport udp port 30514
+logging trap informational
+logging origin-id hostname
+service timestamps log datetime msec
+
+login on-success log
+login on-failure log
+
+archive
+ log config
+  logging enable
+  hidekeys
+  notify syslog
+
+end
+write memory
+```
+
+#### Juniper Junos (`JR1-CORE-SG`)
+
+Send structured RFC 5424 syslog and filter out verbose `mgd` child-process and `show` command chatter while keeping interface up/down events, commits, and logins:
+
+```junos
+configure
+
+set system syslog host <Syslog_IP> any notice
+set system syslog host <Syslog_IP> authorization info
+set system syslog host <Syslog_IP> change-log info
+set system syslog host <Syslog_IP> port 30514
+set system syslog host <Syslog_IP> structured-data
+set system syslog file messages any notice
+set system syslog file messages authorization info
+
+commit and-quit
+```
+
+### 21.6 Build the Grafana Syslog Dashboard
+
+1. Create a new Grafana dashboard (e.g., **Grafana Loki + Vector**) with two **Logs** panels: **Cisco Syslog** and **Juniper Syslog**.
+2. In each panel's query editor (**Code** mode), use `line_format` so `device=<hostname>` always displays consistently on every line:
+   * **Cisco Syslog:**
+     ```logql
+     {job="network-syslog", vendor="cisco_ios"} | line_format "device={{.device}}  {{__line__}}"
+     ```
+   * **Juniper Syslog:**
+     ```logql
+     {job="network-syslog", vendor="juniper_junos"} | line_format "device={{.device}}  {{__line__}}"
+     ```
+3. In each panel's right-hand sidebar under **Logs**, toggle **Unique labels** **OFF** to avoid duplicate `device=` or `severity=` pills, then click **Save dashboard**.
+
+*Verification:* Run an AWX job template or bounce a test loopback interface on `CR1-CORE-SG`, `CR2-CORE-SG`, and `JR1-CORE-SG`. Both panels display clean, real-time logs prefixed with each router's hostname.
+
+> [← Back to Project Overview](./README.md)

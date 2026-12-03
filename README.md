@@ -2,14 +2,14 @@
 
 This project automates configuration updates for **Cisco IOS** and **Juniper Junos** routers using a GitOps workflow. Whenever changes are pushed to GitHub, a local runner checks the configuration against policy rules, detects which features changed, and triggers **Ansible AWX** to update only those features.
 
-It also includes an automated **break-glass failover lane** so network automation keeps running even if Vault, TARANAC (TACACS+), or LLDAP goes offline.
+It also includes an automated **break-glass failover lane** so network automation keeps running even if Vault, TARANAC (TACACS+), or LLDAP goes offline, plus full-stack metrics and centralized syslog visibility in Grafana.
 
 ### Key Features
 * **GitOps & Selective Execution:** Uses Git as the single source of truth and runs only the Ansible tags for modified files.
 * **Policy-as-Code Gate:** Validates inventory variables with Open Policy Agent (Conftest) before any change reaches a live router.
 * **Centralized Identity & Secrets:** Uses LLDAP + TARANAC for router AAA and admin UI logins, with HashiCorp Vault (3-node Raft cluster) for 24-hour password rotation and 1-hour GitHub App tokens.
 * **Automated Break-Glass Failover:** Probes Vault, TARANAC, and LLDAP on every run and automatically switches to local break-glass credentials during an outage.
-* **Full-Stack Monitoring:** Tracks Vault, AWX, and Cisco/Juniper routers (via SNMPv3) using Prometheus and Grafana.
+* **Full-Stack Monitoring & Syslog:** Tracks Vault, AWX, and Cisco/Juniper routers (via SNMPv3) with Prometheus and Grafana, and collects real-time router syslog (including AWX login and config audit trails) using Vector and Grafana Loki with automatic 24-hour log retention.
 
 > **Note:** This project was built from scratch for learning purposes and is not intended for direct production use. Hopefully, it gives you a clear starting point for your own lab!
 
@@ -19,7 +19,7 @@ It also includes an automated **break-glass failover lane** so network automatio
 
 | Category | Component | Details |
 | :--- | :--- | :--- |
-| **Control Node** | Ubuntu VM & K3s | Hosts **Ansible AWX** (NodePort `32000`), **LLDAP**, **HashiCorp Vault (3-node Raft)**, **Prometheus + Grafana**, and a local **GitHub Self-Hosted Runner** |
+| **Control Node** | Ubuntu VM & K3s | Hosts **Ansible AWX** (NodePort `32000`), **LLDAP**, **HashiCorp Vault (3-node Raft)**, **Prometheus + Grafana**, **Loki + Vector**, and a local **GitHub Self-Hosted Runner** |
 | **CI/CD & Git** | GitHub Actions | Syncs private repo via ephemeral 1-hour GitHub App tokens from Vault (with SSH Deploy Key fallback) and triggers AWX using a least-privilege `github-actions-bot` token |
 | **Policy-as-Code** | OPA (Conftest) | Evaluates Rego rules (`policies/loopback.rego`) against `inventory/` before launching AWX jobs |
 | **Network Lab** | EVE-NG Routers | Virtual **Cisco IOS** (SSH + break-glass SSH on TCP `2222`) and **Juniper Junos** (NETCONF / SSH) routers with L3 reachability to AWX |
@@ -27,6 +27,7 @@ It also includes an automated **break-glass failover lane** so network automatio
 | **Secrets** | HashiCorp Vault | 3-node Raft `StatefulSet` on K3s with LDAP Secrets Engine (24h password rotation), GitHub Secrets Plugin, and LDAP Admin Auth |
 | **Break-Glass** | Dual-Lane Failover | Health probes route jobs between `master_job_template` and `breakglass_job_template`, backed by Cisco IOS `line vty 4` (`rotary 1`, port `2222`, ACL restricted to `192.168.50.243`) and Junos `[ tacplus password ]` |
 | **Monitoring** | Prometheus & Grafana | Scrapes **Vault** (Dashboard `25314`), **AWX** (Dashboard `12609`), and **Cisco/Juniper routers** via `prometheus-snmp-exporter` over SNMPv3 (`authPriv` SHA/AES-128) |
+| **Logging** | Vector & Grafana Loki | Collects UDP/TCP syslog on NodePort `30514`, parses Cisco IOS and Juniper Junos headers in VRL, and stores logs in Loki (`SingleBinary`, `1Gi` PVC) with automatic 24-hour retention |
 
 ---
 
@@ -65,3 +66,4 @@ It also includes an automated **break-glass failover lane** so network automatio
     * **Test Case 2 — Vault Down (TARANAC Up, LLDAP Up):** **Passed** after fix. Cisco IOS initially rejected local credentials because TARANAC was still online; resolved by adding a dedicated local-only `line vty 4` (`rotary 1`, port `2222`, `BREAKGLASS-AWX-ONLY` ACL for `192.168.50.243`) and setting `cisco_breakglass_ssh_port: 2222` in AWX.
     * **Test Case 3 — LLDAP Down (Vault Up, TARANAC Up):** **Passed** after fix. Juniper `JR1` initially rejected local `admin` passwords while TARANAC was online; resolved by setting `authentication-order [ tacplus password ]` on `JR1`.
     * **Test Case 4 — TARANAC Down (Vault Up, LLDAP Up):** **Passed** on first try using local break-glass credentials across all routers.
+21. [Centralized Cisco and Juniper syslog with Vector and Grafana Loki (24-hour retention)](./SETUP.md#21-centralized-network-syslog-with-vector-and-grafana-loki) – **Completed**

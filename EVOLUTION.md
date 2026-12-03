@@ -1,6 +1,6 @@
 # Architecture Evolution: Problems Solved, Improvements & Limitations
 
-This guide tracks how the project grew from **Task 2 to Task 20**. For each step, it explains **what problem was solved**, **what improved**, and **what limitations remain**.
+This guide tracks how the project grew from **Task 2 to Task 21**. For each step, it explains **what problem was solved**, **what improved**, and **what limitations remain**.
 
 > **Note:** **Task 1** (installing AWX on K3s) is the starting baseline, so comparisons begin at **Task 2**.
 
@@ -27,6 +27,7 @@ This guide tracks how the project grew from **Task 2 to Task 20**. For each step
 | **18** | AWX Monitoring (Grafana `12609`) | Checking the AWX UI manually for job status | Live AWX job and capacity metrics via read-only token |
 | **19** | Router Monitoring (SNMPv3) | No visibility into live router interfaces or routing | Encrypted SNMPv3 (`authPriv`) metrics + custom NOC dashboard |
 | **20** | Automated Break-Glass Failover | Automation stopped if Vault, TARANAC, or LLDAP failed | Auto-switches to local break-glass lane; all 4 outages verified |
+| **21** | Centralized Syslog (Vector + Loki) | Checking router logs manually via SSH; strict parser drops | Real-time Cisco & Juniper syslog in Grafana with 24h auto-retention |
 
 ---
 
@@ -120,7 +121,7 @@ This guide tracks how the project grew from **Task 2 to Task 20**. For each step
 ### Task 19: Multi-Vendor Router Monitoring (SNMPv3)
 * **Problem Solved:** Added live visibility into Cisco (`CR1`, `CR2`) and Juniper (`JR1`) uptime, traffic, interface errors, and BGP/OSPF peers.
 * **Key Improvement:** Uses encrypted **SNMPv3 (`authPriv` SHA/AES-128)** stored in a K8s `Secret`, combines `if_mib` with a lightweight `routing_mib` `ConfigMap`, and displays health on a custom **Network Devices (SNMPv3)** Grafana dashboard.
-* **Limitation:** No Alertmanager rules or Syslog/Loki aggregation configured yet.
+* **Limitation:** No Alertmanager rules configured yet *(Syslog/Loki aggregation is added in Task 21)*.
 
 ### Task 20: Automated Break-Glass Failover & Outage Resilience
 * **Problem Solved:** Kept network automation running when Vault, TARANAC, or LLDAP goes offline, and fixed router auth deadlocks where local credentials were rejected while TARANAC stayed online.
@@ -132,6 +133,17 @@ This guide tracks how the project grew from **Task 2 to Task 20**. For each step
 * **Limitations (Future Hardening):**
   * Break-glass relies on a static SSH Deploy Key and static local router password stored in AWX (should be rotated periodically and paired with failover alerts in production).
   * Sharing `master_inventory` requires GitHub Actions to orchestrate syncs via API; splitting into a dedicated `breakglass_inventory` would let AWX handle syncs natively.
+
+### Task 21: Centralized Network Syslog with Vector & Grafana Loki
+* **Problem Solved:** Eliminated the need to SSH into individual routers to check interface flaps, BGP resets, or AWX login events, while preventing non-standard Cisco IOS syslog headers from being dropped by strict parsers and protecting limited lab disk space.
+* **Key Improvement:**
+  * **Lightweight Loki Storage:** Deployed Grafana Loki in `SingleBinary` mode with a `1Gi` PVC and the Compactor enabled for automatic **24-hour log retention**.
+  * **Smart Parsing with Vector:** Deployed Vector on NodePort `30514` (`externalTrafficPolicy: Local`) with VRL rules that extract Cisco IOS hostnames, parse Juniper RFC 5424 structured syslog, and tag logs by `vendor` (`cisco_ios` vs. `juniper_junos`).
+  * **Clean Router Audit Trails:** Enabled Cisco IOS SSH login and config-archive syslog (`login on-success/failure log`, `archive log config`) to capture AWX runs, and added a Junos `match` filter to drop noisy `mgd` child-process and `show` command chatter.
+  * **Unified Grafana Dashboard:** Built side-by-side Cisco and Juniper Logs panels formatted with `device=<hostname>` on every line.
+* **Limitations (Lab Trade-offs):**
+  * Syslog traffic runs over unencrypted UDP/TCP on the private lab LAN (production should use TLS syslog / RFC 5425).
+  * Log retention is capped at 24 hours due to the 38GB lab root partition, and no log-based Alertmanager alerts are configured yet.
 
 ---
 
