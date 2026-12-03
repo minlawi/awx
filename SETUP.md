@@ -2262,6 +2262,72 @@ for r in json.load(sys.stdin)["data"]["result"]:
 
 In Grafana (`http://<AWX_VM_IP>:30300`) → **Dashboards** → **New** → **Import**, import your `network-devices-snmpv3.json` dashboard (tracking **Devices Up**, **Admin-Up / Oper-Down Interfaces**, **BGP Peers Established**, **OSPF Neighbors Full**, **Router Uptime**, **64-bit Traffic**, **Errors & Discards**, and **Interface Operational Status**).
 
+### 19.9 Add Prometheus Alert Rules (`network-automation-alerts`)
+
+Deploy a `PrometheusRule` (labeled `release: kube-prometheus-stack` so Prometheus Operator loads it) to alert on failed router SNMPv3 scrapes, sealed Vault pods, and failed AWX jobs:
+
+```bash
+cat << 'EOF' | kubectl apply -f -
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: network-automation-alerts
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: network-automation.rules
+      rules:
+        - alert: SNMPTargetDown
+          expr: up{job="snmp-exporter-prometheus-snmp-exporter"} == 0 or absent(sysName{instance="192.168.50.186"}) or absent(sysName{instance="192.168.50.103"}) or absent(sysName{instance="192.168.50.200"})
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Router SNMPv3 scrape failed"
+            description: "SNMPv3 polling failed or sysName metric is missing for a monitored router."
+
+        - alert: VaultPodSealed
+          expr: vault_core_unsealed == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Vault pod {{ $labels.pod }} is sealed"
+            description: "HashiCorp Vault pod {{ $labels.pod }} has been sealed for over 1 minute."
+
+        - alert: VaultClusterQuorumLow
+          expr: count(vault_core_unsealed == 1) < 2
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Vault Raft cluster below quorum"
+            description: "Fewer than 2 unsealed Vault pods are available."
+
+        - alert: AWXServiceDown
+          expr: up{job="awx-demo-service"} == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "AWX metrics endpoint unreachable"
+            description: "Prometheus cannot scrape AWX at /api/v2/metrics/."
+
+        - alert: AWXJobFailed
+          expr: increase(awx_status_total{status=~"failed|error"}[10m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "AWX job {{ $labels.status }} detected"
+            description: "One or more AWX jobs entered failed/error state in the last 10 minutes."
+EOF
+```
+
+*Verification:* Confirm `network-automation.rules` appears in Prometheus **Alerts** (and `health=ok` via `/api/v1/rules`).
+
 > [← Back to Project Overview](./README.md)
 
 ## 20. Fallback Templates and Outage Resilience Workflows
@@ -2791,7 +2857,7 @@ data:
 
           if match(raw, r'%[A-Z0-9_]+-\d-[A-Z0-9_]+:') {
             .vendor = "cisco_ios"
-          } else if match(raw, r'(junos@2636|mgd|rpd|chassisd|sshd|mib2d|dcd|lacpd|snmpd|kernel|pkid|login|inetd|eventd|craftd|kmd|dfwd|l2ald|pfed|UI_[A-Z0-9_]+)') {
+          } else if match(raw, r'(junos@2636|mgd|rpd|chassisd|sshd|mib2d|dcd|lacpd|snmpd|kernel|pkid|login|inetd|eventd|craftd|kmd|dfwd|l2ald|pfed|xntpd|dot1xd|syslogd|last message repeated|UI_[A-Z0-9_]+)') {
             .vendor = "juniper_junos"
           } else {
             .vendor = "other"
