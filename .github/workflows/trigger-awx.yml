@@ -121,26 +121,31 @@ jobs:
               sleep 3
             done
             echo "${label} timed out (last status: ${POLL_STATUS})"
+            POLL_STATUS="timed_out"
             return 1
           }
 
-          sync_and_wait() {
-            local resource="$1" id="$2" poll_path="$3" label="$4" update_id
-            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" \
-              | jq -r '.project_update // .inventory_update // .id')
-            poll_awx "${poll_path}/${update_id}/" "${label} #${update_id}" 40
-          }
-
           notify_slack() {
-            local job_id="$1" status="$2" tags="$3" limit="$4"
+            local job_id="$1" status="$2" tags="$3" limit="$4" ui_type="${5:-playbook}"
             [[ -n "${SLACK_WEBHOOK_URL:-}" ]] || return 0
             local icon="✅" text msg
             [[ "$status" == "successful" ]] || icon="❌"
-            printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/playbook/%s' \
-              "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "$AWX_URL" "$job_id"
+            printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/%s/%s' \
+              "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "$AWX_URL" "$ui_type" "$job_id"
             msg=$(jq -nc --arg text "$text" '{text: $text}')
             curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null \
               -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
+          }
+
+          sync_and_wait() {
+            local resource="$1" id="$2" poll_path="$3" label="$4" ui_type="$5" update_id rc=0
+            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" \
+              | jq -r '.project_update // .inventory_update // .id')
+            poll_awx "${poll_path}/${update_id}/" "${label} #${update_id}" 80 || rc=$?
+            if [[ "$rc" -ne 0 ]]; then
+              notify_slack "$update_id" "${POLL_STATUS:-timed_out}" "$label" "N/A" "$ui_type"
+            fi
+            return "$rc"
           }
 
           launch_awx() {
@@ -154,7 +159,7 @@ jobs:
             echo "Launched AWX Job #${job_id}"
 
             poll_awx "jobs/${job_id}/" "Job #${job_id}" 60 || rc=$?
-            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit"
+            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit" "playbook"
             return "$rc"
           }
 
@@ -191,10 +196,10 @@ jobs:
           fi
 
           # 4. Sync Project -> Conditional Inventory Sync -> Selective Job Launch
-          sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
+          sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync" "project"
 
           if [[ "$NEED_INV_SYNC" == true ]]; then
-            sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
+            sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync" "inventory"
           else
             echo "No inventory changes. Skipping Inventory sync."
           fi
@@ -218,4 +223,3 @@ jobs:
               launch_awx "$tag_set" "${TAG_GROUPS[$tag_set]}"
             done
           fi
-          
