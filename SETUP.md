@@ -2601,6 +2601,8 @@ ansible_port: "{{ cisco_breakglass_ssh_port | default(22) }}"
 
 *Verification:* Test `ssh -p 2222 admin@<CR1_IP>` from the AWX VM and run `show access-lists BREAKGLASS-AWX-ONLY` on the router to confirm the `permit` counter increments while other IPs are blocked.
 
+> **Security Note:** Because K3s SNATs egress pod traffic behind `<AWX_NODE_IP>`, any pod on that node can reach port `2222`. Rotate the local `admin` password periodically and monitor `line vty 4` / `BREAKGLASS` login events in Loki.
+
 ### 20.4 Configure Juniper Junos Local Fallback (`JR1`)
 
 **Why this is needed:** When LLDAP is offline but TARANAC is still online, configuring `authentication-order [ tacplus ]` causes Junos to block local `admin` password logins upon TACACS+ rejection.
@@ -2614,6 +2616,8 @@ commit and-quit
 ```
 
 *Verification:* Run `show configuration system authentication-order` on `JR1` and confirm it returns `authentication-order [ tacplus password ];`.
+
+> **Security Note:** Keeping `password` in `authentication-order` means local `admin` authentication succeeds even when TARANAC is online. Use a strong local `admin` secret (or SSH key auth) and alert on unexpected `authorization info` local logins in Loki.
 
 ### 20.5 Outage Verification Results (All 4 Test Cases Passed)
 

@@ -133,6 +133,8 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 * **Limitations (Future Hardening):**
   * Break-glass relies on a static SSH Deploy Key and static local router password stored in AWX (should be rotated periodically and paired with failover alerts in production).
   * Sharing `master_inventory` requires GitHub Actions to orchestrate syncs via API; splitting into a dedicated `breakglass_inventory` would let AWX handle syncs natively.
+  * `BREAKGLASS-AWX-ONLY` permits the K3s node IP (shared via SNAT by all pods on that node), and Junos `authentication-order [ tacplus password ]` allows local `admin` password fallback even while TARANAC is online—pair both with Loki login alerting.
+  * **Control-Plane TLS Roadmap:** For production beyond the lab, enable TLS on Vault (`https://`), `ldaps://` (`30636`) for LLDAP, HTTPS Ingress for AWX/Grafana, and RFC 5425 TLS syslog for Vector.
 
 ### Task 21: Centralized Network Syslog with Vector & Grafana Loki
 * **Problem Solved:** Eliminated the need to SSH into individual routers to check interface flaps, BGP resets, or AWX login events, while preventing non-standard Cisco IOS syslog headers from being dropped by strict parsers and protecting limited lab disk space.

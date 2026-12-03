@@ -57,7 +57,7 @@ RUN pip3 install --no-cache-dir ansible-pylibssh
 # 2. Ensure UID 1000 has a valid home directory so libssh reads ~/.ssh/config
 RUN grep -q ":1000:" /etc/passwd || echo "runner:x:1000:0:runner:/home/runner:/bin/bash" >> /etc/passwd && \
     mkdir -p /home/runner/.ssh && \
-    printf "Host *\n    KexAlgorithms +diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1\n    HostKeyAlgorithms +ssh-rsa\n    PubkeyAcceptedAlgorithms +ssh-rsa\n    Ciphers +aes128-cbc,3des-cbc,aes192-cbc,aes256-cbc\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n" | tee /etc/ssh/ssh_config.d/99-legacy-cisco.conf /home/runner/.ssh/config && \
+    printf "Host *\n    KexAlgorithms +diffie-hellman-group14-sha1\n    HostKeyAlgorithms +ssh-rsa\n    PubkeyAcceptedAlgorithms +ssh-rsa\n    StrictHostKeyChecking no\n    UserKnownHostsFile /dev/null\n" | tee /etc/ssh/ssh_config.d/99-legacy-cisco.conf /home/runner/.ssh/config && \
     chown -R 1000:0 /home/runner && \
     chmod 700 /home/runner/.ssh && \
     chmod 600 /home/runner/.ssh/config
@@ -67,7 +67,7 @@ RUN ansible-galaxy collection install cisco.ios ansible.netcommon -p /usr/share/
 
 # 4. Bake SSH environment variables globally into the container
 ENV HOME=/home/runner \
-    ANSIBLE_SSH_ARGS="-o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa"
+    ANSIBLE_SSH_ARGS="-o KexAlgorithms=+diffie-hellman-group14-sha1 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa"
 
 USER 1000
 EOF
