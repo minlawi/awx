@@ -38,7 +38,7 @@ jobs:
           VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
           TARANAC_IP: ${{ secrets.TARANAC_IP }}
           LLDAP_IP: ${{ secrets.LLDAP_IP }}
-          LLDAP_PORT: ${{ secrets.LLDAP_PORT || '3890' }}
+          LLDAP_PORT: ${{ secrets.LLDAP_PORT || '30389' }}
           EVENT_BEFORE: ${{ github.event.before }}
           EVENT_SHA: ${{ github.sha }}
           # --- Update your AWX Resource IDs here ---
@@ -114,9 +114,11 @@ jobs:
           }
 
           # 2. Probe control plane (Vault, TARANAC, LLDAP)
-          VAULT_HOST="${VAULT_ADDR#http://}"
-          VAULT_HOST="${VAULT_HOST#https://}"
-          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_HOST%/}/v1/sys/health?standbyok=true" || true)
+          case "$VAULT_ADDR" in
+            http://*|https://*) VAULT_BASE="${VAULT_ADDR%/}" ;;
+            *) VAULT_BASE="http://${VAULT_ADDR%/}" ;;
+          esac
+          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "${VAULT_BASE}/v1/sys/health?standbyok=true" || true)
           nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
           nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
 
@@ -127,7 +129,7 @@ jobs:
             SOURCE_ID="${NORMAL_SOURCE_ID}"
             TEMPLATE_ID="${NORMAL_TEMPLATE_ID}"
           else
-            echo "Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
+            echo "::warning::Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
             PROJECT_ID="${BG_PROJECT_ID}"
             SOURCE_ID="${BG_SOURCE_ID}"
             TEMPLATE_ID="${BG_TEMPLATE_ID}"

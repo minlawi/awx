@@ -2362,7 +2362,7 @@ In your GitHub repository, go to **Settings** → **Secrets and variables** → 
 * `VAULT_ADDR` — Vault address (e.g., `http://<AWX_VM_IP>:30820`)
 * `TARANAC_IP` — TARANAC server IP
 * `LLDAP_IP` — LLDAP server IP
-* `LLDAP_PORT` — *(Optional)* LLDAP port (defaults to `3890` if not set; use `30389` for K3s NodePort)
+* `LLDAP_PORT` — *(Optional)* LLDAP port (defaults to `30389` for K3s NodePort if not set)
 
 #### Step 2: Find Your AWX Resource IDs
 
@@ -2386,6 +2386,8 @@ on:
       - 'playbooks/**'
       - 'inventory/**'
       - 'policies/**'
+      - 'site.yml'
+      - 'ansible.cfg'
 
 jobs:
   trigger:
@@ -2395,16 +2397,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
-      - name: OPA Policy Check (Loopback /32 & Duplicate IPs)
+      - name: OPA Policy Check (Loopback, IPv4 & Duplicate IPs)
         run: |
+          HOSTS_TMP=$(mktemp /tmp/hosts.ini.XXXXXX.yml)
+          trap 'rm -f "$HOSTS_TMP"' EXIT
           {
             echo "hosts_ini_ips:"
             grep -v '^\s*#' inventory/hosts.ini | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | sed 's/^/  - /' || true
-          } > /tmp/hosts.ini.yml
+          } > "$HOSTS_TMP"
 
-          conftest test --combine -p policies/ /tmp/hosts.ini.yml $(find inventory -name '*.yml' -o -name '*.yaml')
+          conftest test --combine -p policies/ "$HOSTS_TMP" $(find inventory -name '*.yml' -o -name '*.yaml')
 
       - name: Detect changed features and launch AWX
         env:
@@ -2413,7 +2417,9 @@ jobs:
           VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
           TARANAC_IP: ${{ secrets.TARANAC_IP }}
           LLDAP_IP: ${{ secrets.LLDAP_IP }}
-          LLDAP_PORT: ${{ secrets.LLDAP_PORT || '3890' }}
+          LLDAP_PORT: ${{ secrets.LLDAP_PORT || '30389' }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
           # --- Update your AWX Resource IDs here ---
           NORMAL_PROJECT_ID: 15
           NORMAL_SOURCE_ID: 14
@@ -2422,32 +2428,28 @@ jobs:
           BG_SOURCE_ID: 23
           BG_TEMPLATE_ID: 21
         run: |
-          # 1. Inspect changed files to determine tags, host limit, and inventory sync need
-          ALL_CHANGED=$(git diff --name-only HEAD~1 HEAD || true)
+          # 1. Determine accurate git diff range across multi-commit pushes/merges
+          if [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            DIFF_BASE="$EVENT_BEFORE"
+          else
+            DIFF_BASE="HEAD~1"
+          fi
 
-          CHANGED_FILES=$(echo "$ALL_CHANGED" \
+          ALL_CHANGED=$(git diff --name-only "$DIFF_BASE" "$EVENT_SHA" || true)
+          ACTIVE_CHANGED=$(git diff --name-only --diff-filter=ACMRT "$DIFF_BASE" "$EVENT_SHA" || true)
+
+          CHANGED_FILES=$(echo "$ACTIVE_CHANGED" \
             | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' || true)
           TAGS=$(echo "$CHANGED_FILES" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
 
-          if [ -z "$TAGS" ]; then
-            echo "No playbook or variable changes detected. Skipping AWX."
+          # Sync inventory if hosts.ini or any group_vars changed (even if no feature tags changed)
+          NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(inventory/hosts\.ini|inventory/group_vars/)' || true)
+          NEED_PROJ_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(playbooks/|inventory/|site\.yml$|ansible\.cfg$)' || true)
+
+          if [ -z "$TAGS" ] && [ -z "$NEED_INV_SYNC" ] && [ -z "$NEED_PROJ_SYNC" ]; then
+            echo "No playbook, inventory, or config changes detected. Skipping AWX."
             exit 0
           fi
-
-          # Compute dynamic limit ONLY if no playbooks or group_vars changed
-          GLOBAL_CHANGES=$(echo "$CHANGED_FILES" | grep -E '^(playbooks/|inventory/group_vars/)' || true)
-          if [ -z "$GLOBAL_CHANGES" ]; then
-            LIMIT=$(echo "$CHANGED_FILES" \
-              | grep -E '^inventory/host_vars/[^/]+/' \
-              | cut -d'/' -f3 \
-              | sort -u \
-              | paste -sd, -)
-          else
-            LIMIT=""
-          fi
-
-          # Trigger inventory sync ONLY if hosts.ini or group_vars changed
-          NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(inventory/hosts\.ini|inventory/group_vars/)' || true)
 
           # Helper: Authenticated AWX API call
           awx_api() {
@@ -2474,10 +2476,28 @@ jobs:
             exit 1
           }
 
+          # Helper: Launch AWX job template with tags and optional host limit
+          launch_awx() {
+            local tags="$1" limit="$2" payload
+            if [ -n "$limit" ]; then
+              payload="{\"job_tags\": \"${tags}\", \"limit\": \"${limit}\"}"
+              echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ${limit}"
+            else
+              payload="{\"job_tags\": \"${tags}\"}"
+              echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ALL"
+            fi
+
+            awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
+              -H "Content-Type: application/json" \
+              -d "$payload"
+          }
+
           # 2. Probe control plane (Vault, TARANAC, LLDAP)
-          VAULT_HOST="${VAULT_ADDR#http://}"
-          VAULT_HOST="${VAULT_HOST#https://}"
-          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://${VAULT_HOST%/}/v1/sys/health?standbyok=true" || true)
+          case "$VAULT_ADDR" in
+            http://*|https://*) VAULT_BASE="${VAULT_ADDR%/}" ;;
+            *) VAULT_BASE="http://${VAULT_ADDR%/}" ;;
+          esac
+          VAULT_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "${VAULT_BASE}/v1/sys/health?standbyok=true" || true)
           nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
           nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
 
@@ -2488,13 +2508,13 @@ jobs:
             SOURCE_ID="${NORMAL_SOURCE_ID}"
             TEMPLATE_ID="${NORMAL_TEMPLATE_ID}"
           else
-            echo "Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
+            echo "::warning::Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
             PROJECT_ID="${BG_PROJECT_ID}"
             SOURCE_ID="${BG_SOURCE_ID}"
             TEMPLATE_ID="${BG_TEMPLATE_ID}"
           fi
 
-          # 4. Sync Project -> Conditional Inventory Sync -> Launch Job Template
+          # 4. Sync Project -> Conditional Inventory Sync -> Selective Job Launch
           sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
 
           if [ -n "$NEED_INV_SYNC" ]; then
@@ -2503,17 +2523,26 @@ jobs:
             echo "No hosts.ini or group_vars changes. Skipping Inventory sync."
           fi
 
-          if [ -n "$LIMIT" ]; then
-            PAYLOAD="{\"job_tags\": \"${TAGS}\", \"limit\": \"${LIMIT}\"}"
-            echo "Launching Template ${TEMPLATE_ID} with tags: ${TAGS} | limit: ${LIMIT}"
-          else
-            PAYLOAD="{\"job_tags\": \"${TAGS}\"}"
-            echo "Launching Template ${TEMPLATE_ID} with tags: ${TAGS} | limit: ALL"
+          if [ -z "$TAGS" ]; then
+            echo "Sync-only change (hosts.ini, vendor group_vars, site.yml, or ansible.cfg). Skipping Job Template launch."
+            exit 0
           fi
 
-          awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
-            -H "Content-Type: application/json" \
-            -d "$PAYLOAD"
+          GLOBAL_CHANGES=$(echo "$CHANGED_FILES" | grep -E '^(playbooks/|inventory/group_vars/)' || true)
+          if [ -n "$GLOBAL_CHANGES" ]; then
+            launch_awx "$TAGS" ""
+          else
+            HOSTS=$(echo "$CHANGED_FILES" | grep -E '^inventory/host_vars/[^/]+/' | cut -d'/' -f3 | sort -u)
+            for host in $HOSTS; do
+              HOST_TAGS=$(echo "$CHANGED_FILES" \
+                | grep -E "^inventory/host_vars/${host}/.*\.yml$" \
+                | xargs -r -n1 basename \
+                | sed 's/\.yml$//' \
+                | sort -u \
+                | paste -sd, -)
+              [ -n "$HOST_TAGS" ] && launch_awx "$HOST_TAGS" "$host"
+            done
+          fi
 ```
 
 Commit and push:
