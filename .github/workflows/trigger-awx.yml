@@ -109,7 +109,7 @@ jobs:
             printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/playbook/%s' \
               "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "${AWX_URL%/}" "$job_id"
             msg=$(jq -nc --arg text "$text" '{text: $text}')
-            curl -fsS -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
+            curl -fsS -o /dev/null -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
           }
 
           # Helper: Launch AWX job template, wait for completion, and notify Slack
@@ -191,6 +191,8 @@ jobs:
           if [ -n "$GLOBAL_CHANGES" ]; then
             launch_awx "$TAGS" ""
           else
+            # Group hosts sharing the same changed tag set into a single AWX job (leverages forks=25)
+            declare -A TAG_GROUPS=()
             HOSTS=$(echo "$CHANGED_FILES" | grep -E '^inventory/host_vars/[^/]+/' | cut -d'/' -f3 | sort -u)
             for host in $HOSTS; do
               HOST_TAGS=$(echo "$CHANGED_FILES" \
@@ -199,6 +201,11 @@ jobs:
                 | sed 's/\.yml$//' \
                 | sort -u \
                 | paste -sd, -)
-              [ -n "$HOST_TAGS" ] && launch_awx "$HOST_TAGS" "$host"
+              if [ -n "$HOST_TAGS" ]; then
+                TAG_GROUPS["$HOST_TAGS"]="${TAG_GROUPS["$HOST_TAGS"]:+${TAG_GROUPS["$HOST_TAGS"]},}${host}"
+              fi
+            done
+            for tag_set in "${!TAG_GROUPS[@]}"; do
+              launch_awx "$tag_set" "${TAG_GROUPS[$tag_set]}"
             done
           fi
