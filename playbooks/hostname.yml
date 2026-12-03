@@ -4,6 +4,10 @@
   gather_facts: false
 
   tasks:
+    - name: Temporary failure test for Slack alerting
+      ansible.builtin.fail:
+        msg: "Temporary failure test for Slack alerting"
+
   # --- CISCO IOS TASKS ---
     - name: Set hostname on Cisco IOS devices
       cisco.ios.ios_hostname:
