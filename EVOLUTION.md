@@ -121,7 +121,7 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 ### Task 19: Multi-Vendor Router Monitoring (SNMPv3)
 * **Problem Solved:** Added live visibility into Cisco (`CR1`, `CR2`) and Juniper (`JR1`) uptime, traffic, interface errors, and BGP/OSPF peers.
 * **Key Improvement:** Uses encrypted **SNMPv3 (`authPriv` SHA/AES-128)** stored in a K8s `Secret`, combines `if_mib` with a lightweight `routing_mib` `ConfigMap`, and displays health on a custom **Network Devices (SNMPv3)** Grafana dashboard.
-* **Limitation:** Core `PrometheusRule` alerts (`SNMPTargetDown`, `VaultPodSealed`, `AWXJobFailed`) are active, though external Slack/Email Alertmanager receivers are not wired yet *(Syslog/Loki aggregation is added in Task 21)*.
+* **Limitation:** Core `PrometheusRule` alerts (`SNMPTargetDown`, `VaultPodSealed`, `AWXJobFailed`) are wired to Slack via Alertmanager (`slack-webhook` K8s Secret), though Loki log-based alerts (e.g., break-glass logins) are not configured yet *(Syslog/Loki aggregation is added in Task 21)*.
 
 ### Task 20: Automated Break-Glass Failover & Outage Resilience
 * **Problem Solved:** Kept network automation running when Vault, TARANAC, or LLDAP goes offline, and fixed router auth deadlocks where local credentials were rejected while TARANAC stayed online.

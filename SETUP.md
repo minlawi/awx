@@ -2328,6 +2328,61 @@ EOF
 
 *Verification:* Confirm `network-automation.rules` appears in Prometheus **Alerts** (and `health=ok` via `/api/v1/rules`).
 
+### 19.10 Wire Alertmanager to Slack
+
+Store your Slack Incoming Webhook URL in a Kubernetes `Secret` so no secret URL is saved in `values.yaml` or Git:
+
+```bash
+kubectl create secret generic slack-webhook \
+  -n monitoring \
+  --from-literal=url='<SLACK_INCOMING_WEBHOOK_URL>' \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+Append the `alertmanager:` block below to `~/monitoring-k3s/values.yaml` (keeping your existing `grafana:` and `prometheus:` sections intact) so only our five `network-automation.rules` alerts route to Slack (avoiding default single-node K3s noise):
+
+```yaml
+alertmanager:
+  alertmanagerSpec:
+    secrets:
+      - slack-webhook
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      group_by: ['alertname', 'instance', 'pod']
+      group_wait: 15s
+      group_interval: 2m
+      repeat_interval: 1h
+      receiver: 'null'
+      routes:
+        - receiver: 'slack-network-alerts'
+          matchers:
+            - 'alertname =~ "SNMPTargetDown|VaultPodSealed|VaultClusterQuorumLow|AWXServiceDown|AWXJobFailed"'
+    receivers:
+      - name: 'null'
+      - name: 'slack-network-alerts'
+        slack_configs:
+          - api_url_file: '/etc/alertmanager/secrets/slack-webhook/url'
+            send_resolved: true
+            title: '[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}'
+            text: >-
+              {{ range .Alerts }}*Severity:* {{ .Labels.severity }}
+              *Summary:* {{ .Annotations.summary }}
+              *Details:* {{ .Annotations.description }}
+              {{ end }}
+```
+
+Apply the upgrade:
+
+```bash
+helm upgrade kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+  --namespace monitoring -f ~/monitoring-k3s/values.yaml
+kubectl rollout status statefulset/alertmanager-kube-prometheus-stack-alertmanager -n monitoring
+```
+
+*Verification:* Post a synthetic `SNMPTargetDown` alert to Alertmanager's `/api/v2/alerts` endpoint (or check `alertmanager_notifications_total{integration="slack"}`) and confirm `[FIRING] SNMPTargetDown` arrives in your Slack channel.
+
 > [← Back to Project Overview](./README.md)
 
 ## 20. Fallback Templates and Outage Resilience Workflows
