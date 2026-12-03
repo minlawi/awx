@@ -2684,7 +2684,7 @@ data:
 
           if match(raw, r'%[A-Z0-9_]+-\d-[A-Z0-9_]+:') {
             .vendor = "cisco_ios"
-          } else if match(raw, r'(mgd|rpd|chassisd|sshd|mib2d|UI_COMMIT|UI_CMDLINE_READ_LINE)') {
+          } else if match(raw, r'(junos@2636|mgd|rpd|chassisd|sshd|mib2d|dcd|lacpd|snmpd|kernel|pkid|login|inetd|eventd|craftd|kmd|dfwd|l2ald|pfed|UI_[A-Z0-9_]+)') {
             .vendor = "juniper_junos"
           } else {
             .vendor = "other"
@@ -2814,7 +2814,7 @@ write memory
 
 #### Juniper Junos (`JR1-CORE-SG`)
 
-Send structured RFC 5424 syslog and filter out verbose `mgd` child-process and `show` command chatter while keeping interface up/down events, commits, and logins:
+Send structured RFC 5424 syslog (`notice`+, `authorization info`, and `change-log info`) to Vector while keeping verbose `interactive-commands` (`show` command chatter) scoped to the local `interactive-commands` file only:
 
 ```junos
 configure
@@ -2826,6 +2826,7 @@ set system syslog host <Syslog_IP> port 30514
 set system syslog host <Syslog_IP> structured-data
 set system syslog file messages any notice
 set system syslog file messages authorization info
+set system syslog file interactive-commands interactive-commands any
 
 commit and-quit
 ```

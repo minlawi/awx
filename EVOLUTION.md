@@ -139,7 +139,7 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 * **Key Improvement:**
   * **Lightweight Loki Storage:** Deployed Grafana Loki in `SingleBinary` mode with a `1Gi` PVC and the Compactor enabled for automatic **24-hour log retention**.
   * **Smart Parsing with Vector:** Deployed Vector on NodePort `30514` (`externalTrafficPolicy: Local`) with VRL rules that extract Cisco IOS hostnames, parse Juniper RFC 5424 structured syslog, and tag logs by `vendor` (`cisco_ios` vs. `juniper_junos`).
-  * **Clean Router Audit Trails:** Enabled Cisco IOS SSH login and config-archive syslog (`login on-success/failure log`, `archive log config`) to capture AWX runs, and added a Junos `match` filter to drop noisy `mgd` child-process and `show` command chatter.
+  * **Clean Router Audit Trails:** Enabled Cisco IOS SSH login and config-archive syslog (`login on-success/failure log`, `archive log config`) to capture AWX runs, and scoped Junos remote syslog to `any notice`, `authorization info`, and `change-log info` while keeping `interactive-commands` local.
   * **Unified Grafana Dashboard:** Built side-by-side Cisco and Juniper Logs panels formatted with `device=<hostname>` on every line.
 * **Limitations (Lab Trade-offs):**
   * Syslog traffic runs over unencrypted UDP/TCP on the private lab LAN (production should use TLS syslog / RFC 5425).
