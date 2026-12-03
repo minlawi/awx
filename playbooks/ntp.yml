@@ -10,6 +10,13 @@
         config:
           servers: "{{ ntp_servers }}"
         state: merged
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - ntp_servers is defined
+
+    - name: Save configuration on Cisco IOS devices
+      cisco.ios.ios_config:
+        save_when: modified
       when: ansible_network_os == 'cisco.ios.ios'
 
     # --- JUNIPER JUNOS TASKS ---
@@ -18,4 +25,6 @@
         config:
           servers: "{{ ntp_servers }}"
         state: merged
-      when: ansible_network_os == 'juniper.device.junos'
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - ntp_servers is defined
