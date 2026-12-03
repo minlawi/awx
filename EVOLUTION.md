@@ -19,14 +19,14 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 | **10** | Master `site.yml` + Dynamic Tags | Creating a new AWX template for every feature | One master template runs only the tags for changed files |
 | **11** | LLDAP + TARANAC Sync | Managing local users inside TARANAC | Centralized directory users and automatic offboarding |
 | **12** | Vault LDAP Rotation + AWX Lookup | Static passwords stored in AWX | Auto-rotates LDAP passwords every 24h; AWX fetches them live |
-| **13** | OPA (Conftest) Policy Gate | Bad `/32` masks or duplicate IPs reaching routers | Blocks invalid inventory changes before AWX is called |
+| **13** | OPA (Conftest) Policy Gate | Bad IPv4 syntax, `/32` masks, or duplicate IPs reaching routers | Validates IPv4, `/32` masks, and `hosts.ini` uniqueness before AWX runs |
 | **14** | Vault GitHub App Tokens | Static SSH Deploy Keys in AWX and GitHub | Mints 1-hour read-only HTTPS tokens on demand |
 | **15** | 3-Node Vault Raft Cluster | Single-pod Vault point of failure | 3-node HA Raft cluster with automatic leader election |
 | **16** | Vault Monitoring (Grafana `25314`) | Manual CLI checks for sealed Vault pods | Live Prometheus + Grafana dashboard with persistent storage |
 | **17** | Centralized LDAP Admin Sign-In | Separate local admin passwords across 4 UIs | Unified LLDAP login for Vault, AWX, TARANAC, and Grafana |
 | **18** | AWX Monitoring (Grafana `12609`) | Checking the AWX UI manually for job status | Live AWX job and capacity metrics via read-only token |
-| **19** | Router Monitoring (SNMPv3) | No visibility into live router interfaces or routing | Encrypted SNMPv3 (`authPriv`) metrics + custom NOC dashboard |
-| **20** | Automated Break-Glass Failover | Automation stopped if Vault, TARANAC, or LLDAP failed | Auto-switches to local break-glass lane; all 4 outages verified |
+| **19** | Router Monitoring (SNMPv3) & Slack Alerts | No visibility into live routers or proactive outage alerts | Encrypted SNMPv3 (`authPriv`) metrics, NOC dashboard & Alertmanager Slack alerts |
+| **20** | Automated Break-Glass Failover & CI Optimization | Outages halted automation; overlapping pushes could collide | Parallel probes, `concurrency` queueing, tag-grouped `--limit`, Slack cards & 4/4 failover tests |
 | **21** | Centralized Syslog (Vector + Loki) | Checking router logs manually via SSH; strict parser drops | Real-time Cisco & Juniper syslog in Grafana with 24h auto-retention |
 
 ---
@@ -89,8 +89,8 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 * **Limitations (Lab Trade-offs):** Uses plain HTTP (`:30820`) and a root-only cron script for auto-unseal instead of TLS and Cloud KMS.
 
 ### Task 13: Open Policy Agent (Conftest) CI/CD Gate
-* **Problem Solved:** Stopped typos—like duplicate loopback IPs or non-`/32` Router-ID masks—from reaching live routers.
-* **Key Improvement:** Checks `policies/loopback.rego` across all inventory files before calling AWX, aborting bad pushes automatically.
+* **Problem Solved:** Stopped typos—like invalid IPv4 syntax, duplicate loopback/host IPs, or non-`/32` Router-ID masks—from reaching live routers.
+* **Key Improvement:** Checks `policies/loopback.rego` across all inventory YAML files and `inventory/hosts.ini` before calling AWX, aborting bad pushes automatically.
 * **Limitations:** Policies live in the same repo (production should protect them with `CODEOWNERS`), and manual AWX UI launches bypass the GitHub Actions gate.
 
 ### Task 14: Ephemeral GitHub App Tokens via Vault
@@ -106,7 +106,7 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 ### Task 16: Vault Monitoring (Prometheus & Grafana)
 * **Problem Solved:** Replaced manual CLI checks with live monitoring of Vault seal status, active leader, leases, and API health.
 * **Key Improvement:** Deployed `kube-prometheus-stack` with a `1Gi` Grafana PVC, disk-safe Prometheus retention (`5d` / `2GB`), and Grafana Dashboard **`25314`**.
-* **Limitation:** No Alertmanager notifications (Slack/Email) configured yet, and metrics scrape over internal HTTP.
+* **Limitation:** Metrics scrape over internal HTTP *(Alertmanager Slack alerts are added in Task 19)*.
 
 ### Task 17: Centralized LDAP Sign-In for Admin UIs
 * **Problem Solved:** Replaced separate local admin passwords and daily Vault root token usage across **Vault**, **AWX**, **TARANAC**, and **Grafana**.
@@ -118,18 +118,18 @@ This guide tracks how the project grew from **Task 2 to Task 21**. For each step
 * **Key Improvement:** Uses a local read-only `System Auditor` token in a Kubernetes `Secret` (resilient to LLDAP outages), an `awx-metrics` `ServiceMonitor`, and Grafana Dashboard **`12609`**.
 * **Limitation:** The AWX Read token is static and does not auto-rotate.
 
-### Task 19: Multi-Vendor Router Monitoring (SNMPv3)
-* **Problem Solved:** Added live visibility into Cisco (`CR1`, `CR2`) and Juniper (`JR1`) uptime, traffic, interface errors, and BGP/OSPF peers.
-* **Key Improvement:** Uses encrypted **SNMPv3 (`authPriv` SHA/AES-128)** stored in a K8s `Secret`, combines `if_mib` with a lightweight `routing_mib` `ConfigMap`, and displays health on a custom **Network Devices (SNMPv3)** Grafana dashboard.
-* **Limitation:** Core `PrometheusRule` alerts (`SNMPTargetDown`, `VaultPodSealed`, `AWXJobFailed`) are wired to Slack via Alertmanager (`slack-webhook` K8s Secret), though Loki log-based alerts (e.g., break-glass logins) are not configured yet *(Syslog/Loki aggregation is added in Task 21)*.
+### Task 19: Multi-Vendor Router Monitoring (SNMPv3) & Slack Alerting
+* **Problem Solved:** Added live visibility into Cisco (`CR1`, `CR2`) and Juniper (`JR1`) uptime, traffic, interface errors, and BGP/OSPF peers, plus proactive outage notifications.
+* **Key Improvement:** Uses encrypted **SNMPv3 (`authPriv` SHA/AES-128)** stored in a K8s `Secret`, combines `if_mib` with a lightweight `routing_mib` `ConfigMap`, displays health on a custom **Network Devices (SNMPv3)** Grafana dashboard, and routes `PrometheusRule` alerts (`SNMPTargetDown`, `VaultPodSealed`, `VaultClusterQuorumLow`, `AWXServiceDown`, `AWXJobFailed`) to **Slack** via Alertmanager (`slack-webhook` K8s Secret).
+* **Limitation:** Loki log-based alerts (e.g., break-glass logins) are not configured yet *(Syslog/Loki aggregation is added in Task 21)*.
 
-### Task 20: Automated Break-Glass Failover & Outage Resilience
-* **Problem Solved:** Kept network automation running when Vault, TARANAC, or LLDAP goes offline, and fixed router auth deadlocks where local credentials were rejected while TARANAC stayed online.
+### Task 20: Automated Break-Glass Failover & CI/CD Optimization
+* **Problem Solved:** Kept network automation running when Vault, TARANAC, or LLDAP goes offline, fixed router auth deadlocks where local credentials were rejected while TARANAC stayed online, and hardened CI against overlapping pushes and slow sequential checks.
 * **Key Improvement:**
-  * **Dual-Lane CI/CD:** GitHub Actions probes Vault, TARANAC, and LLDAP on every push and automatically routes between `master_job_template` and `breakglass_job_template` (with `Update Revision on Launch` and `Update on launch` unchecked to prevent cross-lane sync failures).
+  * **Optimized Dual-Lane CI/CD:** Updated `.github/workflows/trigger-awx.yml` with `concurrency` queueing (`cancel-in-progress: false`), parallel Vault/TARANAC/LLDAP health probes, unified AWX polling with timeouts, conditional inventory sync, tag-grouped `--limit` launches, and direct Slack job completion cards across the Primary (`master_job_template`) and Break-Glass (`breakglass_job_template`) lanes.
   * **Cisco IOS (`CR1`/`CR2`):** Added dedicated local-only `line vty 4` (`rotary 1`, TCP `2222`) restricted by ACL `BREAKGLASS-AWX-ONLY` (`192.168.50.243`), triggered via `cisco_breakglass_ssh_port: 2222`.
   * **Juniper Junos (`JR1`):** Set `authentication-order [ tacplus password ]` so Junos falls through to the local `admin` password when TARANAC is online but rejects break-glass credentials.
-  * **Fully Verified:** Passed all 4 outage test cases (Vault down, Full outage, LLDAP down, and TARANAC down).
+  * **Fully Verified:** Passed all 4 outage test cases (Full outage, Vault down, LLDAP down, and TARANAC down).
 * **Limitations (Future Hardening):**
   * Break-glass relies on a static SSH Deploy Key and static local router password stored in AWX (should be rotated periodically and paired with failover alerts in production).
   * Sharing `master_inventory` requires GitHub Actions to orchestrate syncs via API; splitting into a dedicated `breakglass_inventory` would let AWX handle syncs natively.
