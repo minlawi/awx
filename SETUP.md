@@ -2323,6 +2323,15 @@ spec:
           annotations:
             summary: "AWX job {{ $labels.status }} detected"
             description: "One or more AWX jobs entered failed/error state in the last 10 minutes."
+
+        - alert: AWXJobCompleted
+          expr: increase(awx_status_total{status="successful"}[2m]) > 0
+          for: 0m
+          labels:
+            severity: info
+          annotations:
+            summary: "AWX job completed successfully"
+            description: "An AWX automation job finished with status=successful."
 EOF
 ```
 
@@ -2358,7 +2367,7 @@ alertmanager:
       routes:
         - receiver: 'slack-network-alerts'
           matchers:
-            - 'alertname =~ "SNMPTargetDown|VaultPodSealed|VaultClusterQuorumLow|AWXServiceDown|AWXJobFailed"'
+            - 'alertname =~ "SNMPTargetDown|VaultPodSealed|VaultClusterQuorumLow|AWXServiceDown|AWXJobFailed|AWXJobCompleted"'
     receivers:
       - name: 'null'
       - name: 'slack-network-alerts'
