@@ -2328,9 +2328,22 @@ EOF
 
 *Verification:* Confirm `network-automation.rules` appears in Prometheus **Alerts** (and `health=ok` via `/api/v1/rules`).
 
-### 19.10 Wire Alertmanager to Slack
+### 19.10 Create a Slack App & Wire Alertmanager / GitHub Actions to Slack
 
-Store your Slack Incoming Webhook URL in a Kubernetes `Secret` so no secret URL is saved in `values.yaml` or Git:
+#### Step 1: Create a Slack App & Incoming Webhook URL
+
+1. Sign in to your Slack workspace and open [https://api.slack.com/apps](https://api.slack.com/apps).
+2. Click **Create New App** → under **From scratch**, choose **Pick features** (*Set up with scopes and events*) → click **Continue**.
+3. On **Step 2 of 4** (*What it can do in Slack?*): either search and add **`incoming-webhook`** under **Bot scopes**, or click **Continue** to skip extra scopes for now.
+4. On **Step 3 of 4** (*What it can respond to in Slack?*): click **Continue** *(no events are required for webhooks)*.
+5. On **Step 4 of 4**: enter an **App Name** (e.g., `AWX Network Alerts`), select your **Workspace**, and click **Create App**.
+6. Click **Go to App Settings** → in the left sidebar under **Features**, click **Incoming Webhooks** → toggle **Activate Incoming Webhooks** to **On**.
+7. Scroll down and click **Add New Webhook to Workspace**, select the **Slack channel** where alerts should post (e.g., `#network-alerts`), and click **Allow**.
+8. Re-open **Features → Incoming Webhooks** (`https://api.slack.com/apps/<APP_ID>/incoming-webhooks`) and click **Copy** next to your generated Webhook URL (`https://hooks.slack.com/services/...`).
+
+#### Step 2: Store the Webhook URL in Kubernetes & Upgrade Alertmanager
+
+Store the Slack Webhook URL in a Kubernetes `Secret` so no secret URL is saved in `values.yaml` or Git:
 
 ```bash
 kubectl create secret generic slack-webhook \
@@ -2381,7 +2394,16 @@ helm upgrade kube-prometheus-stack prometheus-community/kube-prometheus-stack \
 kubectl rollout status statefulset/alertmanager-kube-prometheus-stack-alertmanager -n monitoring
 ```
 
-*Verification:* Post a synthetic `SNMPTargetDown` alert to Alertmanager's `/api/v2/alerts` endpoint (or check `alertmanager_notifications_total{integration="slack"}`) and confirm `[FIRING] SNMPTargetDown` arrives in your Slack channel.
+#### Step 3: Add the Webhook to GitHub Actions (for AWX Job Completion Alerts)
+
+To also receive direct Slack cards when AWX jobs finish (`successful` / `failed`), add the same Webhook URL as a repository secret in GitHub (**Settings → Secrets and variables → Actions → New repository secret**):
+
+* **Name:** `SLACK_WEBHOOK_URL`
+* **Secret:** `<SLACK_INCOMING_WEBHOOK_URL>`
+
+*(See Section `20.2` for the `notify_slack` step in `.github/workflows/trigger-awx.yml`.)*
+
+*Verification:* Post a synthetic `SNMPTargetDown` alert to Alertmanager's `/api/v2/alerts` endpoint (or check `alertmanager_notifications_total{integration="slack"}`) to confirm `[FIRING] SNMPTargetDown` arrives in your Slack channel, and push a variable change to verify the `AWX Job #... -> successful` card arrives.
 
 > [← Back to Project Overview](./README.md)
 
