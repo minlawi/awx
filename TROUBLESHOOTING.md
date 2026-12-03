@@ -215,7 +215,7 @@ Every push to `main`—including documentation updates—triggered the self-host
 ### Root Cause
 
 1. **No Path Filters:** The workflow trigger used `on: push: branches: [main]` without `paths:`, causing unrelated commits (`README.md`, `TROUBLESHOOTING.md`) to spin up CI runs.
-2. **Unconditional Inventory Sync:** `trigger-awx.yml` always called `sync_and_wait "inventory_sources" ...` on every run, adding 15–30 seconds of overhead even when `inventory/hosts.ini` and `group_vars/` were untouched.
+2. **Unconditional Inventory Sync:** `trigger-awx.yml` always called `sync_and_wait "inventory_sources" ...` on every run, adding 15–30 seconds of overhead even when `inventory/` was untouched (e.g., `playbooks/`-only or `site.yml` edits).
 3. **Missing Dynamic Host `limit`:** The workflow extracted `job_tags` from `git diff` but did not extract modified hostnames from `inventory/host_vars/<host>/`, so AWX ran the changed tag across the entire fleet.
 4. **Missing Repo-Level `ansible.cfg`:** AWX defaulted to `forks = 5` and `linear` strategy, limiting multi-device parallelism and lacking per-task timing visibility.
 
@@ -240,7 +240,7 @@ on:
 Parse `git diff` to:
 
 * Set `LIMIT` **only** when all modified files are under `inventory/host_vars/<host>/` (if `playbooks/` or `inventory/group_vars/` change, leave `LIMIT` empty so the full fleet updates).
-* Trigger AWX Inventory Sync **only** when `inventory/hosts.ini` or `inventory/group_vars/` change.
+* Trigger AWX Inventory Sync **whenever** any file under `inventory/` (`hosts.ini`, `group_vars/`, or `host_vars/`) changes, because AWX caches `host_vars` in Postgres during Inventory Sync and skips refreshing them if only Project Sync runs.
 
 ```bash
 ALL_CHANGED=$(git diff --name-only HEAD~1 HEAD || true)
@@ -261,8 +261,8 @@ else
   LIMIT=""
 fi
 
-# Trigger inventory sync ONLY if hosts.ini or group_vars changed
-NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(inventory/hosts\.ini|inventory/group_vars/)' || true)
+# Trigger inventory sync whenever any file under inventory/ changes (hosts.ini, group_vars, or host_vars)
+NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^inventory/' || true)
 ```
 
 Then conditionally sync the inventory and pass `limit` to the AWX launch API:
@@ -273,7 +273,7 @@ sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
 if [ -n "$NEED_INV_SYNC" ]; then
   sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
 else
-  echo "No hosts.ini or group_vars changes. Skipping Inventory sync."
+  echo "No inventory changes. Skipping Inventory sync."
 fi
 
 if [ -n "$LIMIT" ]; then
@@ -293,7 +293,7 @@ awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
 2. Edit both your **Primary** (`17`) and **Break-Glass** (`21`) Job Templates.
 3. Check **Prompt on launch** next to the **Limit** field and click **Save**.
 
-*Verification:* Edit a single file such as `inventory/host_vars/JR1/hostname.yml` and push to `main`. The GitHub Actions log confirms `No hosts.ini or group_vars changes. Skipping Inventory sync.`, launches with `tags: hostname | limit: JR1`, and the AWX API response returns `"ignored_fields":{}`.
+*Verification:* Edit a playbook file such as `playbooks/hostname.yml` and push to `main`—GitHub Actions logs `No inventory changes. Skipping Inventory sync.`. Edit a single host file such as `inventory/host_vars/JR1/hostname.yml` and push to `main`—GitHub Actions runs `Inventory sync`, launches with `tags: hostname | limit: JR1`, and the AWX API response returns `"ignored_fields":{}`.
 
 #### 4. Add `ansible.cfg` at the Repository Root
 

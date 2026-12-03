@@ -63,8 +63,9 @@ jobs:
             | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' || true)
           TAGS=$(echo "$CHANGED_FILES" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
 
-          # Sync inventory if hosts.ini or any group_vars changed (even if no feature tags changed)
-          NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(inventory/hosts\.ini|inventory/group_vars/)' || true)
+          # Sync inventory whenever any file under inventory/ changes (hosts.ini, group_vars, or host_vars),
+          # because AWX caches host_vars in Postgres and only refreshes them on Inventory Source sync.
+          NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^inventory/' || true)
           NEED_PROJ_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(playbooks/|inventory/|site\.yml$|ansible\.cfg$)' || true)
 
           if [ -z "$TAGS" ] && [ -z "$NEED_INV_SYNC" ] && [ -z "$NEED_PROJ_SYNC" ]; then
@@ -141,7 +142,7 @@ jobs:
           if [ -n "$NEED_INV_SYNC" ]; then
             sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
           else
-            echo "No hosts.ini or group_vars changes. Skipping Inventory sync."
+            echo "No inventory changes. Skipping Inventory sync."
           fi
 
           if [ -z "$TAGS" ]; then
