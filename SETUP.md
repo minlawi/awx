@@ -267,6 +267,7 @@ The AWX group name **must match** `hosts: cisco_routers` in `set_hostname.yml`.
      ansible_become: yes
      ansible_become_method: enable
      ```
+     *(Note: Once TARANAC priv-15 authorization and `username admin privilege 15` are active in later sections, SSH sessions land directly at `#`, so `ansible_become` is omitted from `inventory/group_vars/cisco_ios.yml`.)*
    * Click **Save**.
 
 ### 3.4 Create and Launch the Job Template
@@ -654,7 +655,7 @@ RUN grep -q ":1000:" /etc/passwd || echo "runner:x:1000:0:runner:/home/runner:/b
     chmod 700 /home/runner/.ssh && \
     chmod 600 /home/runner/.ssh/config
 
-RUN ansible-galaxy collection install cisco.ios juniper.device ansible.netcommon -p /usr/share/ansible/collections
+RUN ansible-galaxy collection install cisco.ios:11.7.1 juniper.device:2.0.8 ansible.netcommon:8.8.0 -p /usr/share/ansible/collections
 
 ENV HOME=/home/runner \
     ANSIBLE_SSH_ARGS="-o KexAlgorithms=+diffie-hellman-group14-sha1 -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa"

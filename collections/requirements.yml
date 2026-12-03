@@ -1,5 +1,8 @@
 ---
 collections:
   - name: cisco.ios
+    version: "11.7.1"
   - name: juniper.device
+    version: "2.0.8"
   - name: ansible.netcommon
+    version: "8.8.0"
