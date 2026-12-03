@@ -538,27 +538,27 @@ We move all inventory and device variables into Git (`hosts.ini`, `group_vars`, 
 mkdir -p inventory/group_vars inventory/host_vars/CR1
 
 cat << 'EOF' > inventory/hosts.ini
-[cisco_routers]
+[cisco_ios]
 CR1 ansible_host=192.168.50.186
 EOF
 
-cat << 'EOF' > inventory/group_vars/cisco_routers.yml
+cat << 'EOF' > inventory/group_vars/cisco_ios.yml
 ---
-ansible_network_os: cisco.ios.ios
 ansible_connection: ansible.netcommon.network_cli
+ansible_network_os: cisco.ios.ios
 EOF
 
 cat << 'EOF' > inventory/host_vars/CR1/hostname.yml
 ---
-router_hostname: CR1-SOT-PROD
+router_hostname: CR1-CORE-SG-01
 EOF
 
 cat << 'EOF' > inventory/host_vars/CR1/loopback_interfaces.yml
 ---
 loopback_interfaces:
   - name: Loopback0
-    description: Managed by Ansible SOT
-    ipv4: 10.100.100.1 255.255.255.255
+    description: Router-ID
+    ipv4: 10.255.10.11/32
 EOF
 ```
 
@@ -568,7 +568,7 @@ EOF
 cat << 'EOF' > playbooks/set_hostname.yml
 ---
 - name: Configure Cisco IOS Hostname from Source of Truth
-  hosts: cisco_routers
+  hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
 
   tasks:
@@ -577,12 +577,13 @@ cat << 'EOF' > playbooks/set_hostname.yml
         config:
           hostname: "{{ router_hostname }}"
         state: merged
+      when: ansible_network_os == 'cisco.ios.ios'
 EOF
 
 cat << 'EOF' > playbooks/create_loopback.yml
 ---
 - name: Configure Cisco IOS Loopback Interfaces from Source of Truth
-  hosts: cisco_routers
+  hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
 
   tasks:
@@ -594,6 +595,7 @@ cat << 'EOF' > playbooks/create_loopback.yml
             enabled: true
         state: merged
       loop: "{{ loopback_interfaces }}"
+      when: ansible_network_os == 'cisco.ios.ios'
 
     - name: Configure loopback IPv4 address
       cisco.ios.ios_l3_interfaces:
@@ -603,6 +605,7 @@ cat << 'EOF' > playbooks/create_loopback.yml
               - address: "{{ item.ipv4 }}"
         state: merged
       loop: "{{ loopback_interfaces }}"
+      when: ansible_network_os == 'cisco.ios.ios'
 EOF
 ```
 
@@ -617,7 +620,7 @@ EOF
    * **Update options:** Check **Overwrite**, **Overwrite variables**, and **Update on launch**.
 3. Save and click **Sync**, then assign `Git-SOT-Inventory` to your Job Templates.
 
-*Verification:* `CR1` appears automatically under `Git-SOT-Inventory` → **Groups** → `cisco_routers` with its `group_vars` and `host_vars` loaded.
+*Verification:* `CR1` appears automatically under `Git-SOT-Inventory` → **Groups** → `cisco_ios` with its `group_vars` and `host_vars` loaded.
 
 > [← Back to Project Overview](./README.md)
 
@@ -626,6 +629,8 @@ EOF
 To manage both legacy **Cisco IOS** (SSH) and **Juniper Junos** (NETCONF via `juniper.device`), we build one **Custom Execution Environment (EE)** and import it into K3s.
 
 > **Why `juniper.device`?** The older `junipernetworks.junos` collection is deprecated. `juniper.device` is officially maintained by Juniper and uses NETCONF/PyEZ (`junos-eznc`).
+>
+> ![Juniper collection deprecation warning](./assets/juniper-collections.png)
 
 ### 9.1 Build and Import the Multi-Vendor EE
 
@@ -715,26 +720,26 @@ mkdir -p inventory/host_vars/JR1
 
 cat << 'EOF' >> inventory/hosts.ini
 
-[juniper_routers]
+[juniper_junos]
 JR1 ansible_host=192.168.50.200
 EOF
 
-cat << 'EOF' > inventory/group_vars/juniper_routers.yml
+cat << 'EOF' > inventory/group_vars/juniper_junos.yml
 ---
-ansible_network_os: juniper.device.junos
 ansible_connection: ansible.netcommon.netconf
+ansible_network_os: juniper.device.junos
 EOF
 
 cat << 'EOF' > inventory/host_vars/JR1/hostname.yml
 ---
-router_hostname: JR1-SOT-PROD
+router_hostname: JR1-CORE-SG
 EOF
 
 cat << 'EOF' > inventory/host_vars/JR1/loopback_interfaces.yml
 loopback_interfaces:
   - name: lo0
     description: Router-ID
-    ipv4: 10.255.10.3/32
+    ipv4: 10.255.10.33/32
     unit: 0
 EOF
 ```
@@ -909,7 +914,7 @@ We deploy **HashiCorp Vault** on K3s, enable its **LDAP Secrets Engine** to rota
 ### 12.1 Create Service Accounts in LLDAP
 
 * **`vault_bind`** → add to **`lldap_password_manager`** (rotates passwords in LLDAP).
-* **`ldap_ansible`** (or `awx`) → add to **`netadmins`** (synced to TARANAC for AWX router logins).
+* **`awx`** → add to **`netadmins`** (synced to TARANAC for automated AWX router logins).
 
 ### 12.2 Deploy Vault & Install the Native CLI
 
@@ -921,11 +926,11 @@ Deploy Vault on K3s (NodePort `30820`), install the `vault` CLI on Ubuntu, expor
 vault secrets enable ldap
 
 vault write sys/policies/password/network-cli-policy policy=- << 'EOF'
-length = 20
-rule "charset" { charset = "abcdefghijklmnopqrstuvwxyz", min-chars = 4 }
-rule "charset" { charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", min-chars = 4 }
-rule "charset" { charset = "0123456789", min-chars = 4 }
-rule "charset" { charset = "!@#%^_-+=", min-chars = 2 }
+length = 24
+rule "charset" { charset = "abcdefghijklmnopqrstuvwxyz" min-chars = 1 }
+rule "charset" { charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" min-chars = 1 }
+rule "charset" { charset = "0123456789" min-chars = 1 }
+rule "charset" { charset = "!@#%^&*-_=+" min-chars = 1 }
 EOF
 
 vault write ldap/config \
@@ -951,8 +956,8 @@ EOF
 vault auth enable approle
 vault write auth/approle/role/awx-ldap-vault-approle \
   token_policies="awx-read-ldap" \
-  token_ttl=10m \
-  token_max_ttl=30m
+  token_ttl="15m" \
+  token_max_ttl="1h"
 
 vault read auth/approle/role/awx-ldap-vault-approle/role-id
 vault write -f auth/approle/role/awx-ldap-vault-approle/secret-id
@@ -1151,17 +1156,14 @@ spec:
             - name: vault-data
               mountPath: /vault/file
         - name: download-github-plugin
-          image: alpine:3.19
+          image: curlimages/curl:8.10.1
           command:
             - sh
             - -c
             - |
-              set -e
-              PLUGIN_VER="2.1.0"
-              wget -qO /tmp/plugin.tar.gz "https://github.com/martinbaillie/vault-plugin-secrets-github/releases/download/v${PLUGIN_VER}/vault-plugin-secrets-github_${PLUGIN_VER}_linux_amd64.tar.gz"
-              tar -xzf /tmp/plugin.tar.gz -C /vault/plugins vault-plugin-secrets-github
+              curl -fsSL -o /vault/plugins/vault-plugin-secrets-github \
+                https://github.com/martinbaillie/vault-plugin-secrets-github/releases/download/v2.3.2/vault-plugin-secrets-github-linux-amd64
               chmod 755 /vault/plugins/vault-plugin-secrets-github
-              rm -f /tmp/plugin.tar.gz
           volumeMounts:
             - name: vault-plugins
               mountPath: /vault/plugins
@@ -2306,6 +2308,10 @@ name: Trigger AWX Selectively
 on:
   push:
     branches: [main]
+    paths:
+      - 'playbooks/**'
+      - 'inventory/**'
+      - 'policies/**'
 
 jobs:
   trigger:
@@ -2342,15 +2348,32 @@ jobs:
           BG_SOURCE_ID: 23
           BG_TEMPLATE_ID: 21
         run: |
-          # 1. Extract Ansible tags from changed playbooks/vars (exit early if none)
-          TAGS=$(git diff --name-only HEAD~1 HEAD \
+          # 1. Inspect changed files to determine tags, host limit, and inventory sync need
+          ALL_CHANGED=$(git diff --name-only HEAD~1 HEAD || true)
+
+          CHANGED_FILES=$(echo "$ALL_CHANGED" \
             | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' || true)
-          TAGS=$(echo "$TAGS" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
+          TAGS=$(echo "$CHANGED_FILES" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
 
           if [ -z "$TAGS" ]; then
             echo "No playbook or variable changes detected. Skipping AWX."
             exit 0
           fi
+
+          # Compute dynamic limit ONLY if no playbooks or group_vars changed
+          GLOBAL_CHANGES=$(echo "$CHANGED_FILES" | grep -E '^(playbooks/|inventory/group_vars/)' || true)
+          if [ -z "$GLOBAL_CHANGES" ]; then
+            LIMIT=$(echo "$CHANGED_FILES" \
+              | grep -E '^inventory/host_vars/[^/]+/' \
+              | cut -d'/' -f3 \
+              | sort -u \
+              | paste -sd, -)
+          else
+            LIMIT=""
+          fi
+
+          # Trigger inventory sync ONLY if hosts.ini or group_vars changed
+          NEED_INV_SYNC=$(echo "$ALL_CHANGED" | grep -E '^(inventory/hosts\.ini|inventory/group_vars/)' || true)
 
           # Helper: Authenticated AWX API call
           awx_api() {
@@ -2384,27 +2407,39 @@ jobs:
           nc -z -w 2 "${TARANAC_IP}" 49 2>/dev/null && TARANAC_UP=true || TARANAC_UP=false
           nc -z -w 2 "${LLDAP_IP}" "${LLDAP_PORT}" 2>/dev/null && LLDAP_UP=true || LLDAP_UP=false
 
-          # 3. Select Normal vs. Break-Glass lane
+          # 3. Select Normal vs. Break-Glass path
           if [ "$VAULT_HTTP" = "200" ] && [ "$TARANAC_UP" = "true" ] && [ "$LLDAP_UP" = "true" ]; then
-            echo "Control plane healthy -> Normal lane (Project ${NORMAL_PROJECT_ID}, Source ${NORMAL_SOURCE_ID}, Template ${NORMAL_TEMPLATE_ID})"
+            echo "Control plane healthy -> Primary (Project ${NORMAL_PROJECT_ID}, Source ${NORMAL_SOURCE_ID}, Template ${NORMAL_TEMPLATE_ID})"
             PROJECT_ID="${NORMAL_PROJECT_ID}"
             SOURCE_ID="${NORMAL_SOURCE_ID}"
             TEMPLATE_ID="${NORMAL_TEMPLATE_ID}"
           else
-            echo "Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass lane (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
+            echo "Outage detected (Vault=${VAULT_HTTP}, TARANAC=${TARANAC_UP}, LLDAP=${LLDAP_UP}) -> Break-Glass (Project ${BG_PROJECT_ID}, Source ${BG_SOURCE_ID}, Template ${BG_TEMPLATE_ID})"
             PROJECT_ID="${BG_PROJECT_ID}"
             SOURCE_ID="${BG_SOURCE_ID}"
             TEMPLATE_ID="${BG_TEMPLATE_ID}"
           fi
 
-          # 4. Sync Project -> Sync Inventory -> Launch Job Template
+          # 4. Sync Project -> Conditional Inventory Sync -> Launch Job Template
           sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
-          sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
 
-          echo "Launching Template ${TEMPLATE_ID} with tags: ${TAGS}"
+          if [ -n "$NEED_INV_SYNC" ]; then
+            sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
+          else
+            echo "No hosts.ini or group_vars changes. Skipping Inventory sync."
+          fi
+
+          if [ -n "$LIMIT" ]; then
+            PAYLOAD="{\"job_tags\": \"${TAGS}\", \"limit\": \"${LIMIT}\"}"
+            echo "Launching Template ${TEMPLATE_ID} with tags: ${TAGS} | limit: ${LIMIT}"
+          else
+            PAYLOAD="{\"job_tags\": \"${TAGS}\"}"
+            echo "Launching Template ${TEMPLATE_ID} with tags: ${TAGS} | limit: ALL"
+          fi
+
           awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
             -H "Content-Type: application/json" \
-            -d "{\"job_tags\": \"${TAGS}\"}"
+            -d "$PAYLOAD"
 ```
 
 Commit and push:
@@ -2479,13 +2514,13 @@ commit and-quit
 
 ### 20.5 Outage Verification Results (All 4 Test Cases Passed)
 
-* **Test Case 1 — Vault Down, TARANAC Up, LLDAP Up:**
+* **Test Case 1 — Full Outage (Vault Down, TARANAC Down, LLDAP Down):**
+  * *1st Try:* **Passed** on first attempt via `breakglass_job_template` using local break-glass credentials on `CR1`, `CR2` (port `2222`), and `JR1`.
+
+* **Test Case 2 — Vault Down, TARANAC Up, LLDAP Up:**
   * *1st Try:* Failed on Cisco IOS (`CR1`/`CR2`) because TARANAC was online and actively rejected local credentials.
   * *Solution:* Added dedicated local-only `line vty 4` (`rotary 1`, port `2222`, `BREAKGLASS` AAA, `BREAKGLASS-AWX-ONLY` ACL) and injected `cisco_breakglass_ssh_port: 2222` in `breakglass_job_template`.
   * *Final Result:* **Passed** via `breakglass_job_template`.
-
-* **Test Case 2 — Full Outage (Vault Down, TARANAC Down, LLDAP Down):**
-  * *1st Try:* **Passed** on first attempt via `breakglass_job_template` using local break-glass credentials on `CR1`, `CR2` (port `2222`), and `JR1`.
 
 * **Test Case 3 — Vault Up, TARANAC Up, LLDAP Down:**
   * *1st Try:* Failed on Juniper (`JR1`) because TARANAC was online and `authentication-order [ tacplus ]` blocked local `admin` password fallback.
@@ -2744,14 +2779,14 @@ kubectl apply -f vector-syslog.yaml
 2. Set **Connection URL** to `http://loki.monitoring.svc.cluster.local:3100` and click **Save & test**.
 3. Send a test syslog packet from the K3s host:
    ```bash
-   echo '<189>102: CR1-CORE-SG: *Dec  3 11:25:00.000: %SYS-5-CONFIG_I: Configured from console by vty0' > /dev/udp/127.0.0.1/30514
+   echo '<189>102: CR1-CORE-SG-01: *Dec  3 11:25:00.000: %SYS-5-CONFIG_I: Configured from console by vty0' > /dev/udp/127.0.0.1/30514
    ```
 
-*Verification:* Open **Grafana → Explore**, switch the top-left data source dropdown to **Loki**, and run `{job="network-syslog"}`. Confirm the test line appears with `vendor="cisco_ios"` and `device="CR1-CORE-SG"`.
+*Verification:* Open **Grafana → Explore**, switch the top-left data source dropdown to **Loki**, and run `{job="network-syslog"}`. Confirm the test line appears with `vendor="cisco_ios"` and `device="CR1-CORE-SG-01"`.
 
 ### 21.5 Configure Syslog on Cisco IOS & Juniper Junos
 
-#### Cisco IOS (`CR1-CORE-SG` and `CR2-CORE-SG`)
+#### Cisco IOS (`CR1-CORE-SG-01` and `CR2-CORE-SG-01`)
 
 Enable syslog forwarding, include the router hostname in every packet, and turn on SSH login + config command auditing so AWX runs are logged:
 
@@ -2808,6 +2843,6 @@ commit and-quit
      ```
 3. In each panel's right-hand sidebar under **Logs**, toggle **Unique labels** **OFF** to avoid duplicate `device=` or `severity=` pills, then click **Save dashboard**.
 
-*Verification:* Run an AWX job template or bounce a test loopback interface on `CR1-CORE-SG`, `CR2-CORE-SG`, and `JR1-CORE-SG`. Both panels display clean, real-time logs prefixed with each router's hostname.
+*Verification:* Run an AWX job template or bounce a test loopback interface on `CR1-CORE-SG-01`, `CR2-CORE-SG-01`, and `JR1-CORE-SG`. Both panels display clean, real-time logs prefixed with each router's hostname.
 
 > [← Back to Project Overview](./README.md)

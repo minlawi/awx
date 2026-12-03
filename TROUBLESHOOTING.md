@@ -16,6 +16,13 @@ A log of real errors encountered while building this multi-vendor AWX + GitOps +
 
 ### Error Output
 
+```text
+[WARNING]: ansible-pylibssh not installed, falling back to paramiko
+fatal: [192.168.50.186]: FAILED! => {"changed": false, "msg": "Incompatible ssh peer (no acceptable kex algorithm)"}
+```
+
+![Legacy Cisco IOS SSH key exchange error](./assets/ansible-pylibssh.png)
+
 ### Root Cause
 
 By default, Ansible AWX's built-in Execution Environment (`awx-ee`) does not include the `ansible-pylibssh` package. Without it, Ansible automatically falls back to `paramiko` for SSH connections, which rejects the legacy SSH key exchange (`kex`) algorithms and ciphers used by older Cisco IOS images running in EVE-NG.
@@ -114,6 +121,17 @@ sudo podman images
 ## 2. Custom EE Disappears & Inventory Sync Fails (`ErrImageNeverPull`)
 
 ### Error Output
+
+```text
+# AWX Inventory Sync failure:
+Failed to JSON parse a line from worker stream. Error: Expecting value: line 1 column 1 (char 0) Line with invalid JSON data: b''
+# Execution Environment: Missing resource
+
+# K3s Job Pod event:
+Error creating pod: timed out waiting for the condition, ErrImageNeverPull
+```
+
+![AWX Inventory Sync missing custom EE error](./assets/9.1.png)
 
 ### Root Cause
 

@@ -32,7 +32,7 @@ It also includes an automated **break-glass failover lane** so network automatio
 ---
 
 ## Architecture Topology
-![Multi-Vendor Network Automation Topology](./assests/architecture.png)
+![Multi-Vendor Network Automation Topology](./assets/architecture.png)
 
 ## Project Notes
 [![View Notes on Excalidraw](https://img.shields.io/badge/Project_Notes-Excalidraw-6965DB?style=for-the-badge&logo=excalidraw&logoColor=white)](https://app.excalidraw.com/s/1GkvF5YK7dJ/8NU2mcP2T52)
