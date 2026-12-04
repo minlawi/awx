@@ -794,6 +794,68 @@ EOF
 
 For settings shared across all routers (like NTP), place files under `inventory/group_vars/all/` so GitHub Actions automatically triggers the matching tag (`ntp`) without duplicating variables per host.
 
+### 10.4 Update `.github/workflows/trigger-awx.yml` for Dynamic Tag-Based Triggering
+
+Replace the Section 7.3 matrix workflow with a dynamic tag-based workflow targeting `Master-Network-Deploy` (ID `17`). At this stage, AWX still handles Git syncing automatically via **Update Revision on Launch** and **Update on launch** *(later upgraded to OPA policy gating, parallel control-plane probes, and dual-lane API syncs in Section 20.2)*:
+
+```yaml
+name: Trigger AWX Selectively (Dynamic Tags)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'playbooks/**'
+      - 'inventory/**'
+      - 'site.yml'
+
+jobs:
+  trigger:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed features and launch Master-Network-Deploy
+        env:
+          AWX_URL: ${{ secrets.AWX_BASE_URL }}
+          AWX_TOKEN: ${{ secrets.AWX_API_TOKEN }}
+          MASTER_TEMPLATE_ID: 17
+        run: |
+          set -euo pipefail
+
+          CHANGED_FILES=$(git diff --name-only --diff-filter=ACMRT HEAD~1 HEAD \
+            | grep -E '^(playbooks/|inventory/host_vars/[^/]+/|inventory/group_vars/all/).*\.yml$' || true)
+
+          TAGS=$(echo "$CHANGED_FILES" | xargs -r -n1 basename | sed 's/\.yml$//' | sort -u | paste -sd, -)
+
+          if [[ -z "$TAGS" ]]; then
+            echo "No feature playbook or variable changes detected. Skipping AWX."
+            exit 0
+          fi
+
+          PAYLOAD=$(jq -nc --arg tags "$TAGS" '{job_tags: $tags}')
+          echo "Launching Template ${MASTER_TEMPLATE_ID} with tags: ${TAGS}"
+
+          curl -fsS -X POST "${AWX_URL%/}/api/v2/job_templates/${MASTER_TEMPLATE_ID}/launch/" \
+            -H "Authorization: Bearer ${AWX_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD"
+```
+
+Commit and push:
+
+```bash
+git add .github/workflows/trigger-awx.yml
+git commit -m "ci: refactor AWX trigger workflow to dynamic tag-based execution"
+git push origin main
+```
+
+*Verification:* Editing `inventory/host_vars/CR1/loopback_interfaces.yml` launches Template `17` with `job_tags: loopback_interfaces`, skipping `hostname` and `ntp`.
+
 > [← Back to Project Overview](./README.md)
 
 ## 11. Integrate LLDAP with TARANAC for Directory-Backed AAA
@@ -910,18 +972,28 @@ In **TARANAC → Settings → LDAP → New LDAP Configuration (OpenLDAP)**:
 
 ## 12. Automated Credential Rotation and Runtime Lookup with HashiCorp Vault
 
-We deploy **HashiCorp Vault** on K3s, enable its **LDAP Secrets Engine** to rotate the AWX automation account password every 24 hours, and configure AWX to fetch the live password at runtime using **AppRole**.
+We deploy **HashiCorp Vault** on K3s, enable its **LDAP Secrets Engine** to rotate the AWX automation account password every 24 hours, and configure AWX to fetch the live username and password at runtime using **AppRole**.
 
 ### 12.1 Create Service Accounts in LLDAP
 
 * **`vault_bind`** → add to **`lldap_password_manager`** (rotates passwords in LLDAP).
 * **`awx`** → add to **`netadmins`** (synced to TARANAC for automated AWX router logins).
 
-### 12.2 Deploy Vault & Install the Native CLI
+### 12.2 Deploy Vault & Install the Native CLI on Ubuntu
 
-Deploy Vault on K3s (NodePort `30820`), install the `vault` CLI on Ubuntu, export `VAULT_ADDR="http://<AWX_VM_IP>:30820"`, initialize (`vault operator init -key-shares=1 -key-threshold=1`), and unseal.
+1. **Install the HashiCorp Vault CLI on your Ubuntu host:**
+   ```bash
+   sudo apt update && sudo apt install -y gpg wget lsb-release
+   wget -O- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+   echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+   sudo apt update && sudo apt install -y vault
+   vault version
+   ```
+2. **Deploy Vault on K3s** (NodePort `30820`), export `VAULT_ADDR="http://<AWX_VM_IP>:30820"`, initialize (`vault operator init -key-shares=1 -key-threshold=1`), and unseal using the generated unseal key.
 
 ### 12.3 Configure Vault LDAP Rotation & AppRole
+
+> **Who uses this AppRole & for what?** **Ansible AWX** (`Vault-LDAP-Lookup` credential) uses the `awx-ldap-vault-approle` AppRole to authenticate to Vault at job runtime and read the live, auto-rotated `awx` router login credentials (`username` and `password`) from `ldap/static-cred/vault-ldap-secret-role`. Its policy (`awx-read-ldap`) is strictly read-only on that single path, keeping router credential retrieval isolated from other Vault engines (such as GitHub App token minting in Section 14).
 
 ```bash
 vault secrets enable ldap
@@ -964,12 +1036,14 @@ vault read auth/approle/role/awx-ldap-vault-approle/role-id
 vault write -f auth/approle/role/awx-ldap-vault-approle/secret-id
 ```
 
-### 12.4 Link Vault Lookup in AWX
+### 12.4 Link Vault Lookup in AWX (Username & Password)
 
 1. Create a **`HashiCorp Vault Secret Lookup`** credential (`Vault-LDAP-Lookup`) pointing to `http://<AWX_VM_IP>:30820` with **API Version: `v1`** and the AppRole `role_id` / `secret_id`.
-2. On your `Machine` credential (`LDAP_Credential`), click the **Key** icon next to **Password** and link `Vault-LDAP-Lookup` (`ldap` / `static-cred/vault-ldap-secret-role` / `password`).
+2. On your `Machine` credential (`LDAP_Credential`), link **both** fields to Vault so neither the username nor the password is stored statically in AWX:
+   * **Username:** Click the **Key** icon next to **Username** → link `Vault-LDAP-Lookup` (`ldap` / `static-cred/vault-ldap-secret-role` / `username`).
+   * **Password:** Click the **Key** icon next to **Password** → link `Vault-LDAP-Lookup` (`ldap` / `static-cred/vault-ldap-secret-role` / `password`).
 
-*Verification:* Run `vault write -f ldap/rotate-role/vault-ldap-secret-role` and launch `Master-Network-Deploy`—AWX fetches the new password automatically and succeeds.
+*Verification:* Run `vault write -f ldap/rotate-role/vault-ldap-secret-role` and launch `Master-Network-Deploy`—AWX fetches the live username and newly rotated password automatically and succeeds.
 
 > [← Back to Project Overview](./README.md)
 
@@ -1133,6 +1207,13 @@ EOF
 ## 14. Ephemeral GitHub App Tokens with HashiCorp Vault
 
 To replace static GitHub SSH Deploy Keys in normal operations, we register a read-only **GitHub App**, update `vault.yaml` to download and mount `vault-plugin-secrets-github` via an init container, configure a read-only permission set and isolated AppRole (`awx-github-vault-approle`), and switch AWX to HTTPS sync.
+
+**Required Information from GitHub (to configure in Vault):**
+* **App ID (`app_id`):** Numeric ID of your registered GitHub App (from the app's **General** settings page).
+* **Private Key (`prv_key`):** Downloaded RSA `.pem` signing key generated under the GitHub App's **Private keys** section (used by Vault to sign JWTs).
+* **Installation ID (`installation_id`):** Numeric ID assigned after installing the app on your account/repo (copied from the URL `/settings/installations/<INSTALLATION_ID>`).
+* **Repository Name(s) (`repositories`):** Exact repo name(s) the minted tokens are scoped to (e.g., `["awx"]`).
+* **Repository Permissions (`permissions`):** Scoped to `contents: read` (read-only Git pull access).
 
 ### 14.1 Create & Install the GitHub App on GitHub
 
@@ -1376,6 +1457,12 @@ vault write -f auth/approle/role/awx-github-vault-approle/secret-id
 ## 15. Migrate Single-Node Vault (File) to a 3-Node Raft Cluster on K3s
 
 To move Vault from a single-node `Deployment` (`storage "file"`) to a 3-node High-Availability `StatefulSet` (`storage "raft"`) with zero data loss, we use `vault operator migrate` to copy all secrets engines, policies, and AppRoles into Raft storage.
+
+| Storage Type | Persistence | High Availability (HA) | Best Use Case |
+| :--- | :--- | :--- | :--- |
+| **`inmem`** *(In-Memory)* | None (all data lost on restart) | No | Ephemeral dev/testing only (`vault server -dev`) |
+| **`file`** *(Filesystem)* | Yes (local disk / PVC) | No (single node only) | Simple single-node labs; single point of failure |
+| **`raft`** *(Integrated Storage)* | Yes (replicated across node PVCs) | Yes (built-in quorum & failover) | **Recommended** for K3s HA clusters & production; supports online snapshots |
 
 ### 15.1 Pre-Migration Checks & Full Backup
 
@@ -2506,7 +2593,7 @@ In your GitHub repository, go to **Settings** → **Secrets and variables** → 
 * `TARANAC_IP` — TARANAC server IP
 * `LLDAP_IP` — LLDAP server IP
 * `LLDAP_PORT` — *(Optional)* LLDAP port (defaults to `30389` for K3s NodePort if not set)
-* `SLACK_WEBHOOK_URL` — *(Optional)* Slack Incoming Webhook URL to post AWX job completion status
+* `SLACK_WEBHOOK_URL` — *(Optional)* Slack Incoming Webhook URL to post AWX job and sync status
 
 #### Step 2: Find Your AWX Resource IDs
 
@@ -2518,7 +2605,7 @@ Open each resource in the AWX Web UI and copy the numeric ID from your browser's
 
 #### Step 3: Update `.github/workflows/trigger-awx.yml`
 
-Replace `.github/workflows/trigger-awx.yml` with the optimized workflow below (which queues overlapping pushes via `concurrency`, probes Vault/TARANAC/LLDAP in parallel, uses unified AWX polling with timeouts, groups routers by changed tags, and posts results to Slack) and update the six AWX IDs inside the `env:` block:
+Replace `.github/workflows/trigger-awx.yml` with the optimized workflow below (which queues overlapping pushes via `concurrency`, probes Vault/TARANAC/LLDAP in parallel, uses a 240s sync timeout with Slack alerts on sync failures/timeouts, groups routers by changed tags, and posts job results to Slack) and update the six AWX IDs inside the `env:` block:
 
 ```yaml
 name: Trigger AWX Selectively
@@ -2644,26 +2731,31 @@ jobs:
               sleep 3
             done
             echo "${label} timed out (last status: ${POLL_STATUS})"
+            POLL_STATUS="timed_out"
             return 1
           }
 
-          sync_and_wait() {
-            local resource="$1" id="$2" poll_path="$3" label="$4" update_id
-            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" \
-              | jq -r '.project_update // .inventory_update // .id')
-            poll_awx "${poll_path}/${update_id}/" "${label} #${update_id}" 40
-          }
-
           notify_slack() {
-            local job_id="$1" status="$2" tags="$3" limit="$4"
+            local job_id="$1" status="$2" tags="$3" limit="$4" ui_type="${5:-playbook}"
             [[ -n "${SLACK_WEBHOOK_URL:-}" ]] || return 0
             local icon="✅" text msg
             [[ "$status" == "successful" ]] || icon="❌"
-            printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/playbook/%s' \
-              "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "$AWX_URL" "$job_id"
+            printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/%s/%s' \
+              "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "$AWX_URL" "$ui_type" "$job_id"
             msg=$(jq -nc --arg text "$text" '{text: $text}')
             curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null \
               -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
+          }
+
+          sync_and_wait() {
+            local resource="$1" id="$2" poll_path="$3" label="$4" ui_type="$5" update_id rc=0
+            update_id=$(awx_api -X POST "${AWX_URL}/api/v2/${resource}/${id}/update/" \
+              | jq -r '.project_update // .inventory_update // .id')
+            poll_awx "${poll_path}/${update_id}/" "${label} #${update_id}" 80 || rc=$?
+            if [[ "$rc" -ne 0 ]]; then
+              notify_slack "$update_id" "${POLL_STATUS:-timed_out}" "$label" "N/A" "$ui_type"
+            fi
+            return "$rc"
           }
 
           launch_awx() {
@@ -2677,7 +2769,7 @@ jobs:
             echo "Launched AWX Job #${job_id}"
 
             poll_awx "jobs/${job_id}/" "Job #${job_id}" 60 || rc=$?
-            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit"
+            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit" "playbook"
             return "$rc"
           }
 
@@ -2714,10 +2806,10 @@ jobs:
           fi
 
           # 4. Sync Project -> Conditional Inventory Sync -> Selective Job Launch
-          sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync"
+          sync_and_wait "projects" "$PROJECT_ID" "project_updates" "Project sync" "project"
 
           if [[ "$NEED_INV_SYNC" == true ]]; then
-            sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync"
+            sync_and_wait "inventory_sources" "$SOURCE_ID" "inventory_updates" "Inventory sync" "inventory"
           else
             echo "No inventory changes. Skipping Inventory sync."
           fi
@@ -2747,7 +2839,7 @@ Commit and push:
 
 ```bash
 git add .github/workflows/trigger-awx.yml
-git commit -m "ci: optimize AWX trigger workflow with concurrency and parallel probes"
+git commit -m "ci: optimize AWX trigger workflow with concurrency, parallel probes, and sync alerts"
 git push origin main
 ```
 
