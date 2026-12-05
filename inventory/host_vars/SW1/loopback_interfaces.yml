@@ -1,0 +1,5 @@
+---
+loopback_interfaces:
+  - name: Loopback0
+    description: Router-ID
+    ipv4: 10.255.10.14/32
