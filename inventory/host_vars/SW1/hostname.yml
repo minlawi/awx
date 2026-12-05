@@ -1,2 +1,3 @@
 ---
+# Hostname configuration for SW1
 router_hostname: LEAF-SW1
