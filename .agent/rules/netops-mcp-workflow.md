@@ -21,6 +21,13 @@ trigger: always_on
      - Prefer idempotent resource modules over raw CLI config modules whenever the installed collection provides one.
      - If the target device requires a collection that is not installed in the container, stop and report the missing collection before generating tasks.
    - Match the target host's existing inventory group and connection variables; never hardcode credentials, enable secrets, or tokens.
+   - **Repository Layout & CI/CD Tag Contract (Required for `trigger-awx.yml`):**
+     - Always use `.yml` file extensions.
+     - Existing inventory groups: `cisco_ios`, `juniper_junos`. Existing hosts: `CR1`, `CR2`, `JR1`.
+     - Feature playbooks go in `playbooks/<feature>.yml` and must be imported in `site.yml` with `tags: [<feature>]` matching the exact filename stem.
+     - Fleet-wide feature variables go in `inventory/group_vars/all/<feature>.yml`.
+     - Per-device feature variables go in `inventory/host_vars/<hostname>/<feature>.yml` (never flat `host_vars/<hostname>.yml`).
+     - Keep vendor connection/OS settings in flat `inventory/group_vars/cisco_ios.yml` and `inventory/group_vars/juniper_junos.yml`. If adding vendor-scoped feature vars later, convert the flat file into `inventory/group_vars/<vendor>/connection.yml` before adding `inventory/group_vars/<vendor>/<feature>.yml`.
 
 4. **Mandatory Validation Loop via Ansible MCP:**
    - Run `ansible_lint` via the `ansible` MCP server on every new or modified playbook in `/workspace`.

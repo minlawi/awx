@@ -31,7 +31,7 @@ jobs:
           trap 'rm -f "$HOSTS_TMP"' EXIT
           {
             echo "hosts_ini_ips:"
-            grep -v '^\s*#' inventory/hosts.ini \
+            sed 's/#.*//' inventory/hosts.ini \
               | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' \
               | sed 's/^/  - /' || true
           } > "$HOSTS_TMP"
@@ -80,24 +80,23 @@ jobs:
             [[ "$f" =~ ^(playbooks/|inventory/|site\.yml$) ]] && NEED_PROJ_SYNC=true
           done
 
-          GLOBAL_CHANGE=false
-          declare -A ALL_TAGS_MAP=()
-          declare -A HOST_TAG_SETS=()
+          declare -A GLOBAL_TAGS_MAP=()
+          declare -A LIMIT_TAG_SETS=()
           for f in "${ACTIVE_CHANGED[@]}"; do
-            [[ "$f" == *.yml ]] || continue
+            [[ "$f" == *.yml || "$f" == *.yaml ]] || continue
             base="${f##*/}"
-            tag="${base%.yml}"
+            tag="${base%.*}"
 
             if [[ "$f" =~ ^(playbooks/|inventory/group_vars/all/) ]]; then
-              GLOBAL_CHANGE=true
-              ALL_TAGS_MAP["$tag"]=1
-            elif [[ "$f" =~ ^inventory/host_vars/([^/]+)/ ]]; then
-              ALL_TAGS_MAP["$tag"]=1
-              HOST_TAG_SETS["${BASH_REMATCH[1]}"]+="${tag}"$'\n'
+              GLOBAL_TAGS_MAP["$tag"]=1
+            elif [[ "$f" =~ ^inventory/(group_vars|host_vars)/([^/]+)/ ]]; then
+              # Keep connection/plumbing files inside subdirectories sync-only
+              [[ "$tag" =~ ^(connection|vars|main|vault)$ ]] && continue
+              LIMIT_TAG_SETS["${BASH_REMATCH[2]}"]+="${tag}"$'\n'
             fi
           done
 
-          if [[ ${#ALL_TAGS_MAP[@]} -eq 0 && "$NEED_INV_SYNC" == false && "$NEED_PROJ_SYNC" == false ]]; then
+          if [[ ${#GLOBAL_TAGS_MAP[@]} -eq 0 && ${#LIMIT_TAG_SETS[@]} -eq 0 && "$NEED_INV_SYNC" == false && "$NEED_PROJ_SYNC" == false ]]; then
             echo "No playbook, inventory, or config changes detected. Skipping AWX."
             exit 0
           fi
@@ -158,7 +157,7 @@ jobs:
               -H "Content-Type: application/json" -d "$payload" | jq -r '.job // .id')
             echo "Launched AWX Job #${job_id}"
 
-            poll_awx "jobs/${job_id}/" "Job #${job_id}" 60 || rc=$?
+            poll_awx "jobs/${job_id}/" "Job #${job_id}" 160 || rc=$?
             notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit" "playbook"
             return "$rc"
           }
@@ -204,22 +203,34 @@ jobs:
             echo "No inventory changes. Skipping Inventory sync."
           fi
 
-          if [[ ${#ALL_TAGS_MAP[@]} -eq 0 ]]; then
-            echo "Sync-only change (hosts.ini, vendor group_vars, or site.yml). Skipping Job Template launch."
+          if [[ ${#GLOBAL_TAGS_MAP[@]} -eq 0 && ${#LIMIT_TAG_SETS[@]} -eq 0 ]]; then
+            echo "Sync-only change (hosts.ini, vendor connection group_vars, or site.yml). Skipping Job Template launch."
             exit 0
           fi
 
-          if [[ "$GLOBAL_CHANGE" == true ]]; then
-            TAGS=$(printf '%s\n' "${!ALL_TAGS_MAP[@]}" | sort | paste -sd, -)
-            launch_awx "$TAGS" ""
-          else
-            # Group hosts sharing the same changed tag set into a single AWX job
+          if [[ ${#GLOBAL_TAGS_MAP[@]} -gt 0 ]]; then
+            GLOBAL_TAGS=$(printf '%s\n' "${!GLOBAL_TAGS_MAP[@]}" | sort | paste -sd, -)
+            launch_awx "$GLOBAL_TAGS" ""
+          fi
+
+          # Group targets (hosts or vendor groups) sharing the same remaining tag set into one AWX job
+          if [[ ${#LIMIT_TAG_SETS[@]} -gt 0 ]]; then
             declare -A TAG_GROUPS=()
-            for host in $(printf '%s\n' "${!HOST_TAG_SETS[@]}" | sort); do
-              host_tags=$(printf '%s' "${HOST_TAG_SETS[$host]}" | sort -u | paste -sd, -)
-              TAG_GROUPS["$host_tags"]+="${TAG_GROUPS[$host_tags]:+,}${host}"
+            for target in $(printf '%s\n' "${!LIMIT_TAG_SETS[@]}" | sort); do
+              filtered_tags=()
+              while IFS= read -r t; do
+                [[ -n "$t" && -z "${GLOBAL_TAGS_MAP[$t]+x}" ]] && filtered_tags+=("$t")
+              done < <(printf '%s' "${LIMIT_TAG_SETS[$target]}" | sort -u)
+
+              if [[ ${#filtered_tags[@]} -gt 0 ]]; then
+                target_tags=$(printf '%s\n' "${filtered_tags[@]}" | paste -sd, -)
+                TAG_GROUPS["$target_tags"]+="${TAG_GROUPS[$target_tags]:+,}${target}"
+              fi
             done
-            for tag_set in "${!TAG_GROUPS[@]}"; do
-              launch_awx "$tag_set" "${TAG_GROUPS[$tag_set]}"
-            done
+
+            if [[ ${#TAG_GROUPS[@]} -gt 0 ]]; then
+              for tag_set in $(printf '%s\n' "${!TAG_GROUPS[@]}" | sort); do
+                launch_awx "$tag_set" "${TAG_GROUPS[$tag_set]}"
+              done
+            fi
           fi
