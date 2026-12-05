@@ -2,6 +2,7 @@
 - name: Configure Dynamic Device Hostname
   hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
+  # Applies hostname across all Cisco IOS and Juniper Junos hosts
 
   tasks:
   # --- CISCO IOS TASKS ---

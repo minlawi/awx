@@ -2,6 +2,7 @@
 - name: Configure NTP Servers from Source of Truth
   hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
+  # Applies NTP servers across all Cisco IOS and Juniper Junos hosts
 
   tasks:
     # --- CISCO IOS TASKS ---
