@@ -29,7 +29,7 @@
       cisco.ios.ios_config:
         save_when: modified
       when: ansible_network_os == 'cisco.ios.ios'
-      
+
   # --- JUNIPER JUNOS TASKS ---
     - name: Configure Juniper JUNOS Loopback description and status
       juniper.device.junos_interfaces:
