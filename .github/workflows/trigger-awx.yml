@@ -76,8 +76,12 @@ jobs:
           NEED_INV_SYNC=false
           NEED_PROJ_SYNC=false
           for f in "${ALL_CHANGED[@]}"; do
-            [[ "$f" == inventory/* ]] && NEED_INV_SYNC=true
-            [[ "$f" =~ ^(playbooks/|inventory/|site\.yml$) ]] && NEED_PROJ_SYNC=true
+            if [[ "$f" == inventory/* ]]; then
+              NEED_INV_SYNC=true
+            fi
+            if [[ "$f" =~ ^(playbooks/|inventory/|site\.yml$) ]]; then
+              NEED_PROJ_SYNC=true
+            fi
           done
 
           declare -A GLOBAL_TAGS_MAP=()
@@ -90,9 +94,12 @@ jobs:
             if [[ "$f" =~ ^(playbooks/|inventory/group_vars/all/) ]]; then
               GLOBAL_TAGS_MAP["$tag"]=1
             elif [[ "$f" =~ ^inventory/(group_vars|host_vars)/([^/]+)/ ]]; then
+              target="${BASH_REMATCH[2]}"
               # Keep connection/plumbing files inside subdirectories sync-only
-              [[ "$tag" =~ ^(connection|vars|main|vault)$ ]] && continue
-              LIMIT_TAG_SETS["${BASH_REMATCH[2]}"]+="${tag}"$'\n'
+              if [[ "$tag" =~ ^(connection|vars|main|vault)$ ]]; then
+                continue
+              fi
+              LIMIT_TAG_SETS["$target"]+="${tag}"$'\n'
             fi
           done
 
@@ -219,7 +226,9 @@ jobs:
             for target in $(printf '%s\n' "${!LIMIT_TAG_SETS[@]}" | sort); do
               filtered_tags=()
               while IFS= read -r t; do
-                [[ -n "$t" && -z "${GLOBAL_TAGS_MAP[$t]+x}" ]] && filtered_tags+=("$t")
+                if [[ -n "$t" && -z "${GLOBAL_TAGS_MAP[$t]+x}" ]]; then
+                  filtered_tags+=("$t")
+                fi
               done < <(printf '%s' "${LIMIT_TAG_SETS[$target]}" | sort -u)
 
               if [[ ${#filtered_tags[@]} -gt 0 ]]; then
