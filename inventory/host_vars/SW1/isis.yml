@@ -1,0 +1,5 @@
+---
+isis_net: 49.0001.0030.0300.3003.00
+isis_interfaces:
+  - GigabitEthernet1/0/1
+  - GigabitEthernet1/0/2

@@ -1,0 +1,4 @@
+---
+isis_net: 49.0001.0010.0100.1001.00
+isis_interfaces:
+  - Ethernet0/1

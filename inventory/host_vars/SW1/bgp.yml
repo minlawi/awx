@@ -1,0 +1,4 @@
+---
+bgp_peer_hosts:
+  - CR1
+  - CR2

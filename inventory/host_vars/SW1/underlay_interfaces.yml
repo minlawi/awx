@@ -1,0 +1,10 @@
+---
+underlay_interfaces:
+  - name: GigabitEthernet1/0/1
+    description: Link to R1 Ethernet0/1
+    mode: layer3
+    ipv4: 10.0.11.2/30
+  - name: GigabitEthernet1/0/2
+    description: Link to R2 GigabitEthernet0/2
+    mode: layer3
+    ipv4: 10.0.11.6/30

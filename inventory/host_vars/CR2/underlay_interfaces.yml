@@ -1,0 +1,5 @@
+---
+underlay_interfaces:
+  - name: GigabitEthernet0/2
+    description: Link to S1 GigabitEthernet1/0/2
+    ipv4: 10.0.11.5/30

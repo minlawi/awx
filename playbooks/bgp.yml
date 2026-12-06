@@ -1,0 +1,71 @@
+---
+- name: Configure iBGP Overlay on Cisco IOS Devices
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+
+  tasks:
+    - name: Initialize iBGP neighbor lists
+      ansible.builtin.set_fact:
+        bgp_router_id: "{{ (loopback_interfaces | first).ipv4.split('/')[0] }}"
+        bgp_global_neighbors: []
+        bgp_af_neighbors: []
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined
+        - loopback_interfaces is defined
+
+    - name: Build iBGP neighbor definitions from peer Loopback0 addresses
+      ansible.builtin.set_fact:
+        bgp_global_neighbors: >-
+          {{
+            bgp_global_neighbors + [{
+              'neighbor_address': hostvars[item].loopback_interfaces[0].ipv4.split('/')[0],
+              'remote_as': bgp_as,
+              'update_source': bgp_update_source
+            }]
+          }}
+        bgp_af_neighbors: >-
+          {{
+            bgp_af_neighbors + [{
+              'neighbor_address': hostvars[item].loopback_interfaces[0].ipv4.split('/')[0],
+              'activate': true
+            }]
+          }}
+      loop: "{{ bgp_peer_hosts | default([]) }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined
+        - loopback_interfaces is defined
+
+    - name: Configure Cisco IOS global iBGP process and neighbors
+      cisco.ios.ios_bgp_global:
+        config:
+          as_number: "{{ bgp_as }}"
+          bgp:
+            router_id:
+              address: "{{ bgp_router_id }}"
+          neighbors: "{{ bgp_global_neighbors }}"
+        state: merged
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined
+
+    - name: Activate IPv4 unicast iBGP neighbors on Cisco IOS
+      cisco.ios.ios_bgp_address_family:
+        config:
+          as_number: "{{ bgp_as }}"
+          address_family:
+            - afi: ipv4
+              safi: unicast
+              neighbors: "{{ bgp_af_neighbors }}"
+        state: merged
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined
+
+    - name: Save configuration on Cisco IOS devices
+      cisco.ios.ios_config:
+        save_when: modified
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined

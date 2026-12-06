@@ -1,0 +1,37 @@
+---
+- name: Configure L3 Underlay Interfaces on Cisco IOS Devices
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+
+  tasks:
+    - name: Configure Cisco IOS underlay interface mode, description, and status
+      cisco.ios.ios_interfaces:
+        config:
+          - name: "{{ item.name }}"
+            description: "{{ item.description }}"
+            mode: "{{ item.mode | default(omit) }}"
+            enabled: true
+        state: merged
+      loop: "{{ underlay_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - underlay_interfaces is defined
+
+    - name: Configure Cisco IOS underlay interface IPv4 address
+      cisco.ios.ios_l3_interfaces:
+        config:
+          - name: "{{ item.name }}"
+            ipv4:
+              - address: "{{ item.ipv4 }}"
+        state: merged
+      loop: "{{ underlay_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - underlay_interfaces is defined
+
+    - name: Save configuration on Cisco IOS devices
+      cisco.ios.ios_config:
+        save_when: modified
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - underlay_interfaces is defined

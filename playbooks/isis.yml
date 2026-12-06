@@ -1,0 +1,44 @@
+---
+- name: Configure IS-IS Underlay on Cisco IOS Devices
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+
+  tasks:
+    - name: Configure Cisco IOS IS-IS global process
+      cisco.ios.ios_config:
+        parents: "router isis {{ isis_process }}"
+        lines:
+          - "net {{ isis_net }}"
+          - "is-type {{ isis_level }}"
+          - "metric-style {{ isis_metric_style }}"
+          - passive-interface Loopback0
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - isis_net is defined
+
+    - name: Enable IS-IS on Loopback0
+      cisco.ios.ios_config:
+        parents: interface Loopback0
+        lines:
+          - "ip router isis {{ isis_process }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - isis_net is defined
+
+    - name: Enable IS-IS point-to-point on underlay interfaces
+      cisco.ios.ios_config:
+        parents: "interface {{ item }}"
+        lines:
+          - "ip router isis {{ isis_process }}"
+          - isis network point-to-point
+      loop: "{{ isis_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - isis_interfaces is defined
+
+    - name: Save configuration on Cisco IOS devices
+      cisco.ios.ios_config:
+        save_when: modified
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - isis_net is defined

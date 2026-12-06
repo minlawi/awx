@@ -1,3 +1,2 @@
 ---
-# Desired hostname for SW1
-router_hostname: LEAF-SW1
+router_hostname: S1

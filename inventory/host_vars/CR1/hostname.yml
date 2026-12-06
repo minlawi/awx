@@ -1,1 +1,2 @@
-router_hostname: CR1-CORE-SG
+---
+router_hostname: R1

@@ -9,6 +9,21 @@
   tags:
     - loopback_interfaces
 
+- name: Configure Underlay Interfaces
+  ansible.builtin.import_playbook: playbooks/underlay_interfaces.yml
+  tags:
+    - underlay_interfaces
+
+- name: Configure IS-IS Underlay
+  ansible.builtin.import_playbook: playbooks/isis.yml
+  tags:
+    - isis
+
+- name: Configure iBGP Overlay
+  ansible.builtin.import_playbook: playbooks/bgp.yml
+  tags:
+    - bgp
+
 - name: Configure NTP Servers
   ansible.builtin.import_playbook: playbooks/ntp.yml
   tags:

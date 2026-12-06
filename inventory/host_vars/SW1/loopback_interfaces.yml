@@ -1,6 +1,5 @@
 ---
-# Desired loopback interfaces for SW1
 loopback_interfaces:
   - name: Loopback0
     description: Router-ID
-    ipv4: 10.255.10.14/32
+    ipv4: 3.3.3.3/32
