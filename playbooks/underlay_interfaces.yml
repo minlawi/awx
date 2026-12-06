@@ -46,6 +46,44 @@
         - underlay_interfaces is defined
 
     # --- JUNIPER JUNOS TASKS ---
+    - name: Gather current Juniper JUNOS L3 interfaces
+      juniper.device.junos_l3_interfaces:
+        state: gathered
+      register: junos_l3_gathered
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - underlay_interfaces is defined
+
+    - name: Remove stale IPv4 addresses from Juniper JUNOS underlay interfaces
+      juniper.device.junos_config:
+        lines: >-
+          {{
+            stale_ips | map('regex_replace', '^(.*)$',
+            'delete interfaces ' ~ item.name ~ ' unit ' ~ (item.unit | default(0)) ~ ' family inet address \1') | list
+          }}
+      vars:
+        live_iface: >-
+          {{
+            junos_l3_gathered.gathered | default([])
+            | selectattr('name', 'equalto', item.name)
+            | selectattr('unit', 'defined')
+            | selectattr('unit', 'equalto', item.unit | default(0) | int)
+            | first | default({})
+          }}
+        live_ips: "{{ live_iface.ipv4 | default([]) | map(attribute='address') | list }}"
+        desired_ips: >-
+          {{
+            underlay_interfaces
+            | selectattr('name', 'equalto', item.name)
+            | map(attribute='ipv4') | list
+          }}
+        stale_ips: "{{ live_ips | difference(desired_ips) }}"
+      loop: "{{ underlay_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - underlay_interfaces is defined
+        - stale_ips | length > 0
+
     - name: Configure Juniper JUNOS underlay interface description and status
       juniper.device.junos_interfaces:
         config:
