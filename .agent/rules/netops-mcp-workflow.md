@@ -5,8 +5,10 @@ trigger: always_on
 # Network Automation MCP Workflow (Read-Only Discovery + Dynamic Ansible MCP Selection)
 
 1. **Live Discovery (Read-Only):**
-   - For **Cisco IOS / IOS-XE** targets, inspect live device state first using the `ios-xe` MCP server (`show_command`).
-   - For non-Cisco targets without an active read-only MCP server, inspect the repository inventory, `host_vars`/`group_vars`, and existing playbooks first—never call `ios-xe` against non-Cisco hosts.
+   - For **Cisco IOS / IOS-XE** targets (`CR1`, `CR2`), inspect live device state first using the `ios-xe` MCP server (`show_command`).
+   - For **Juniper Junos** targets (`JR1`), inspect live device state first using the `junos` MCP server with read-only tools only: `get_router_list`, `gather_device_facts`, `execute_junos_command`, `execute_junos_command_batch`, `get_junos_config`, and `junos_config_diff`.
+   - **Strict Read-Only Guardrail (`junos`):** Never invoke `load_and_commit_config`, `confirm_commit`, `render_and_apply_j2_template`, or `execute_junos_pfe_command`. Never call `ios-xe` against Juniper hosts or `junos` against Cisco hosts. All configuration changes must be written as Ansible playbooks/vars, validated with `ansible_lint`, and deployed via Git -> OPA -> AWX.
+   - For any other platform without an active read-only MCP server, inspect the repository inventory, `host_vars`/`group_vars`, and existing playbooks first.
    - Never assume interface, routing, NTP, or AAA state without checking live output or existing repo definitions first.
 
 2. **Propose Before Generating:**
