@@ -1,0 +1,6 @@
+---
+underlay_interfaces:
+  - name: ge-0/0/1
+    unit: 0
+    description: Link to R2 GigabitEthernet0/1
+    ipv4: 10.0.11.9/30

@@ -1,9 +1,10 @@
 ---
-- name: Configure L3 Underlay Interfaces on Cisco IOS Devices
+- name: Configure L3 Underlay Interfaces on Network Devices
   hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
 
   tasks:
+    # --- CISCO IOS TASKS ---
     - name: Enable IP routing on Cisco IOS devices
       cisco.ios.ios_config:
         lines:
@@ -42,4 +43,30 @@
         save_when: modified
       when:
         - ansible_network_os == 'cisco.ios.ios'
+        - underlay_interfaces is defined
+
+    # --- JUNIPER JUNOS TASKS ---
+    - name: Configure Juniper JUNOS underlay interface description and status
+      juniper.device.junos_interfaces:
+        config:
+          - name: "{{ item.name }}"
+            description: "{{ item.description }}"
+            enabled: true
+        state: merged
+      loop: "{{ underlay_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - underlay_interfaces is defined
+
+    - name: Configure Juniper JUNOS underlay interface IPv4 address
+      juniper.device.junos_l3_interfaces:
+        config:
+          - name: "{{ item.name }}"
+            unit: "{{ item.unit | default(0) }}"
+            ipv4:
+              - address: "{{ item.ipv4 }}"
+        state: merged
+      loop: "{{ underlay_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
         - underlay_interfaces is defined

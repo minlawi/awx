@@ -1,24 +1,16 @@
 ---
-- name: Configure iBGP Overlay on Cisco IOS Devices
+- name: Configure iBGP Overlay on Network Devices
   hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
 
   tasks:
-    - name: Enable IP routing on Cisco IOS devices
-      cisco.ios.ios_config:
-        lines:
-          - ip routing
-      when:
-        - ansible_network_os == 'cisco.ios.ios'
-        - bgp_peer_hosts is defined
-
     - name: Initialize iBGP neighbor lists
       ansible.builtin.set_fact:
         bgp_router_id: "{{ (loopback_interfaces | first).ipv4.split('/')[0] }}"
         bgp_global_neighbors: []
         bgp_af_neighbors: []
+        bgp_peer_ips: []
       when:
-        - ansible_network_os == 'cisco.ios.ios'
         - bgp_peer_hosts is defined
         - loopback_interfaces is defined
 
@@ -29,7 +21,7 @@
             bgp_global_neighbors + [{
               'neighbor_address': hostvars[item].loopback_interfaces[0].ipv4.split('/')[0],
               'remote_as': bgp_as,
-              'update_source': bgp_update_source
+              'update_source': bgp_update_source | default('Loopback0')
             }]
           }}
         bgp_af_neighbors: >-
@@ -39,11 +31,23 @@
               'activate': true
             }]
           }}
+        bgp_peer_ips: >-
+          {{
+            bgp_peer_ips + [hostvars[item].loopback_interfaces[0].ipv4.split('/')[0]]
+          }}
       loop: "{{ bgp_peer_hosts | default([]) }}"
+      when:
+        - bgp_peer_hosts is defined
+        - loopback_interfaces is defined
+
+    # --- CISCO IOS TASKS ---
+    - name: Enable IP routing on Cisco IOS devices
+      cisco.ios.ios_config:
+        lines:
+          - ip routing
       when:
         - ansible_network_os == 'cisco.ios.ios'
         - bgp_peer_hosts is defined
-        - loopback_interfaces is defined
 
     - name: Configure Cisco IOS global iBGP process and neighbors
       cisco.ios.ios_bgp_global:
@@ -76,4 +80,26 @@
         save_when: modified
       when:
         - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined
+
+    # --- JUNIPER JUNOS TASKS ---
+    - name: Configure Juniper JUNOS routing-options and iBGP group
+      juniper.device.junos_config:
+        lines:
+          - "set routing-options router-id {{ bgp_router_id }}"
+          - "set routing-options autonomous-system {{ bgp_as }}"
+          - "set protocols bgp group {{ bgp_group_name }} type internal"
+          - "set protocols bgp group {{ bgp_group_name }} local-address {{ bgp_router_id }}"
+          - "set protocols bgp group {{ bgp_group_name }} family inet unicast"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - bgp_peer_hosts is defined
+
+    - name: Configure Juniper JUNOS iBGP neighbors
+      juniper.device.junos_config:
+        lines:
+          - "set protocols bgp group {{ bgp_group_name }} neighbor {{ item }}"
+      loop: "{{ bgp_peer_ips | default([]) }}"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
         - bgp_peer_hosts is defined

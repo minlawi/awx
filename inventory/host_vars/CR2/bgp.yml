@@ -2,3 +2,4 @@
 bgp_peer_hosts:
   - CR1
   - SW1
+  - JR1

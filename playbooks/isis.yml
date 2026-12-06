@@ -1,9 +1,10 @@
 ---
-- name: Configure IS-IS Underlay on Cisco IOS Devices
+- name: Configure IS-IS Underlay on Network Devices
   hosts: "{{ target_hosts | default('all') }}"
   gather_facts: false
 
   tasks:
+    # --- CISCO IOS TASKS ---
     - name: Enable IP routing on Cisco IOS devices
       cisco.ios.ios_config:
         lines:
@@ -50,3 +51,25 @@
       when:
         - ansible_network_os == 'cisco.ios.ios'
         - isis_net is defined
+
+    # --- JUNIPER JUNOS TASKS ---
+    - name: Configure Juniper JUNOS IS-IS family iso and process
+      juniper.device.junos_config:
+        lines:
+          - "set interfaces lo0 unit 0 family iso address {{ isis_net }}"
+          - set protocols isis level 1 disable
+          - set protocols isis level 2 wide-metrics-only
+          - set protocols isis interface lo0.0 passive
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - isis_net is defined
+
+    - name: Enable IS-IS point-to-point on Juniper JUNOS underlay interfaces
+      juniper.device.junos_config:
+        lines:
+          - "set interfaces {{ item.split('.')[0] }} unit {{ item.split('.')[1] | default(0) }} family iso"
+          - "set protocols isis interface {{ item }} point-to-point"
+      loop: "{{ isis_interfaces | default([]) }}"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - isis_interfaces is defined

@@ -3,3 +3,6 @@ underlay_interfaces:
   - name: GigabitEthernet0/2
     description: Link to S1 GigabitEthernet1/0/2
     ipv4: 10.0.11.5/30
+  - name: GigabitEthernet0/1
+    description: Link to JR1 ge-0/0/1
+    ipv4: 10.0.11.10/30

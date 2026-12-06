@@ -49,6 +49,6 @@
             unit: "{{ item.unit | default(0) }}"
             ipv4:
               - address: "{{ item.ipv4 }}"
-        state: merged
+        state: replaced
       loop: "{{ loopback_interfaces | default([]) }}"
       when: ansible_network_os == 'juniper.device.junos'
