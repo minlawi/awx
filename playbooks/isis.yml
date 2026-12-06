@@ -4,6 +4,14 @@
   gather_facts: false
 
   tasks:
+    - name: Enable IP routing on Cisco IOS devices
+      cisco.ios.ios_config:
+        lines:
+          - ip routing
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - isis_net is defined
+
     - name: Configure Cisco IOS IS-IS global process
       cisco.ios.ios_config:
         parents: "router isis {{ isis_process }}"

@@ -4,6 +4,14 @@
   gather_facts: false
 
   tasks:
+    - name: Enable IP routing on Cisco IOS devices
+      cisco.ios.ios_config:
+        lines:
+          - ip routing
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - bgp_peer_hosts is defined
+
     - name: Initialize iBGP neighbor lists
       ansible.builtin.set_fact:
         bgp_router_id: "{{ (loopback_interfaces | first).ipv4.split('/')[0] }}"
