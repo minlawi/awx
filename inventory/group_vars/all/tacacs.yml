@@ -1,0 +1,7 @@
+---
+tacacs_group_name: TARANAC-GRP
+tacacs_server_name: TARANAC-01
+tacacs_server_ip: 192.168.50.201
+tacacs_timeout: 2
+mcp_ro_username: mcp-ro
+mcp_ro_cisco_secret5: "$1$NzcM$awsEyvXh0xqWwZ3vrDoL5/"

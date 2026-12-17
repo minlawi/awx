@@ -28,3 +28,8 @@
   ansible.builtin.import_playbook: playbooks/ntp.yml
   tags:
     - ntp
+
+- name: Configure TACACS+ AAA and MCP Fallback
+  ansible.builtin.import_playbook: playbooks/tacacs.yml
+  tags:
+    - tacacs

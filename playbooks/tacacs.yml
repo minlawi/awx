@@ -1,0 +1,123 @@
+---
+- name: Configure TACACS+ AAA and MCP Fallback from Source of Truth
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+  # Applies TACACS+ AAA and local MCP fallback across Cisco IOS and Juniper Junos hosts
+
+  tasks:
+    # --- CISCO IOS TASKS ---
+    - name: Ensure local fallback user on Cisco IOS devices
+      cisco.ios.ios_config:
+        lines:
+          - "username {{ mcp_ro_username }} privilege 15 secret 5 {{ mcp_ro_cisco_secret5 }}"
+      no_log: true
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - tacacs_server_ip is defined
+        - mcp_ro_username is defined
+        - mcp_ro_cisco_secret5 is defined
+
+    - name: Configure TACACS+ server on Cisco IOS devices
+      cisco.ios.ios_config:
+        parents: "tacacs server {{ tacacs_server_name }}"
+        lines:
+          - "address ipv4 {{ tacacs_server_ip }}"
+          - "timeout {{ tacacs_timeout }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - tacacs_server_ip is defined
+
+    - name: Configure global TACACS+ source-interface and timeout on Cisco IOS devices
+      cisco.ios.ios_config:
+        lines:
+          - "ip tacacs source-interface {{ tacacs_source_interface }}"
+          - "tacacs-server timeout {{ tacacs_timeout }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - tacacs_server_ip is defined
+        - tacacs_vrf is not defined
+        - tacacs_source_interface is defined
+
+    - name: Configure global AAA TACACS+ server group on Cisco IOS devices
+      cisco.ios.ios_config:
+        parents: "aaa group server tacacs+ {{ tacacs_group_name }}"
+        lines:
+          - "server name {{ tacacs_server_name }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - tacacs_server_ip is defined
+        - tacacs_vrf is not defined
+
+    - name: Configure VRF-aware AAA TACACS+ server group on Cisco IOS devices
+      cisco.ios.ios_config:
+        parents: "aaa group server tacacs+ {{ tacacs_group_name }}"
+        lines:
+          - "server name {{ tacacs_server_name }}"
+          - "ip vrf forwarding {{ tacacs_vrf }}"
+          - "ip tacacs source-interface {{ tacacs_source_interface }}"
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - tacacs_server_ip is defined
+        - tacacs_vrf is defined
+        - tacacs_source_interface is defined
+
+    - name: Save configuration on Cisco IOS devices
+      cisco.ios.ios_config:
+        save_when: modified
+      when:
+        - ansible_network_os == 'cisco.ios.ios'
+        - tacacs_server_ip is defined
+
+    # --- JUNIPER JUNOS TASKS ---
+    - name: Read current Junos TACACS+ and accounting configuration
+      juniper.device.junos_command:
+        commands:
+          - "show configuration system tacplus-server | display set"
+          - "show configuration system accounting destination tacplus | display set"
+      changed_when: false
+      register: junos_tacacs_cfg
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - tacacs_server_ip is defined
+
+    - name: Rename stale Junos TACACS+ server IP atomically
+      juniper.device.junos_config:
+        lines: >-
+          {{
+            (stale_tacacs_ips | map('regex_replace', '^(.*)$',
+            'rename system tacplus-server \1 to ' ~ tacacs_server_ip) | list)
+            + (stale_acct_ips | map('regex_replace', '^(.*)$',
+            'rename system accounting destination tacplus server \1 to ' ~ tacacs_server_ip) | list)
+          }}
+      vars:
+        stale_tacacs_ips: >-
+          {{
+            (junos_tacacs_cfg.stdout[0] | default('') | regex_findall('set system tacplus-server (\S+)'))
+            | unique
+            | difference([tacacs_server_ip])
+          }}
+        stale_acct_ips: >-
+          {{
+            stale_tacacs_ips
+            | select('in', junos_tacacs_cfg.stdout[1] | default(''))
+            | list
+          }}
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - tacacs_server_ip is defined
+        - tacacs_server_ip not in (junos_tacacs_cfg.stdout[0] | default(''))
+        - stale_tacacs_ips | length > 0
+
+    - name: Configure Junos TACACS+ authentication and accounting
+      juniper.device.junos_config:
+        lines:
+          - "set system authentication-order tacplus"
+          - "set system authentication-order password"
+          - "set system tacplus-server {{ tacacs_server_ip }} source-address {{ ansible_host }}"
+          - "set system accounting events login"
+          - "set system accounting events change-log"
+          - "set system accounting events interactive-commands"
+          - "set system accounting destination tacplus server {{ tacacs_server_ip }} source-address {{ ansible_host }}"
+      when:
+        - ansible_network_os == 'juniper.device.junos'
+        - tacacs_server_ip is defined

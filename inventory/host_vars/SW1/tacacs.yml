@@ -1,0 +1,3 @@
+---
+tacacs_source_interface: GigabitEthernet0/0
+tacacs_vrf: Mgmt-vrf
