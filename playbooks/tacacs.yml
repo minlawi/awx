@@ -70,10 +70,11 @@
 
     # --- JUNIPER JUNOS TASKS ---
     - name: Read current Junos TACACS+ and accounting configuration
-      juniper.device.junos_command:
-        commands:
-          - "show configuration system tacplus-server | display set"
-          - "show configuration system accounting destination tacplus | display set"
+      ansible.netcommon.netconf_get:
+        source: running
+        lock: never
+        display: xml
+        filter: "<configuration><system><tacplus-server/><accounting/></system></configuration>"
       changed_when: false
       register: junos_tacacs_cfg
       when:
@@ -90,22 +91,22 @@
             'rename system accounting destination tacplus server \1 to ' ~ tacacs_server_ip) | list)
           }}
       vars:
-        stale_tacacs_ips: >-
+        current_tacacs_ips: >-
           {{
-            (junos_tacacs_cfg.stdout[0] | default('') | regex_findall('set system tacplus-server (\S+)'))
+            (junos_tacacs_cfg.stdout | default('') | regex_findall('<tacplus-server><name>([0-9.]+)</name>'))
             | unique
-            | difference([tacacs_server_ip])
           }}
-        stale_acct_ips: >-
+        current_acct_ips: >-
           {{
-            stale_tacacs_ips
-            | select('in', junos_tacacs_cfg.stdout[1] | default(''))
-            | list
+            (junos_tacacs_cfg.stdout | default('') | regex_findall('<server><name>([0-9.]+)</name>'))
+            | unique
           }}
+        stale_tacacs_ips: "{{ current_tacacs_ips | difference([tacacs_server_ip]) }}"
+        stale_acct_ips: "{{ stale_tacacs_ips | intersect(current_acct_ips) }}"
       when:
         - ansible_network_os == 'juniper.device.junos'
         - tacacs_server_ip is defined
-        - tacacs_server_ip not in (junos_tacacs_cfg.stdout[0] | default(''))
+        - tacacs_server_ip not in current_tacacs_ips
         - stale_tacacs_ips | length > 0
 
     - name: Configure Junos TACACS+ authentication and accounting
