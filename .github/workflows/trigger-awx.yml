@@ -178,7 +178,7 @@ jobs:
               if [[ -n "$v_token" ]]; then
                 v_secret=$(curl -fsS --connect-timeout 5 --max-time 10 \
                   -H "X-Vault-Token: ${v_token}" \
-                  "${VAULT_BASE}/v1/secret/data/ci/servicenow" || true)
+                  "${VAULT_BASE}/v1/secret/data/servicenow/awx" || true)
                 if [[ -n "$v_secret" ]]; then
                   SN_HOST=$(jq -r '.data.data.host // empty' <<< "$v_secret")
                   SN_USERNAME=$(jq -r '.data.data.username // empty' <<< "$v_secret")
