@@ -48,8 +48,16 @@ jobs:
           LLDAP_IP: ${{ secrets.LLDAP_IP }}
           LLDAP_PORT: ${{ secrets.LLDAP_PORT || '30389' }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          # ServiceNow (prefers Vault AppRole if set, falls back to GitHub Secrets)
+          VAULT_SN_ROLE_ID: ${{ secrets.VAULT_SN_ROLE_ID }}
+          VAULT_SN_SECRET_ID: ${{ secrets.VAULT_SN_SECRET_ID }}
+          SN_HOST: ${{ secrets.SN_HOST }}
+          SN_USERNAME: ${{ secrets.SN_USERNAME }}
+          SN_PASSWORD: ${{ secrets.SN_PASSWORD }}
           EVENT_BEFORE: ${{ github.event.before }}
           EVENT_SHA: ${{ github.sha }}
+          EVENT_ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           # --- Update your AWX Resource IDs here ---
           NORMAL_PROJECT_ID: 15
           NORMAL_SOURCE_ID: 14
@@ -132,12 +140,15 @@ jobs:
           }
 
           notify_slack() {
-            local job_id="$1" status="$2" tags="$3" limit="$4" ui_type="${5:-playbook}"
+            local job_id="$1" status="$2" tags="$3" limit="$4" ui_type="${5:-playbook}" itsm_line="${6:-}"
             [[ -n "${SLACK_WEBHOOK_URL:-}" ]] || return 0
             local icon="✅" text msg
             [[ "$status" == "successful" ]] || icon="❌"
             printf -v text '%s *AWX Job #%s* (%s) -> *%s*\n*Tags:* `%s` | *Limit:* `%s` | *Commit:* `%s`\n*Job URL:* %s/#/jobs/%s/%s' \
               "$icon" "$job_id" "$LANE_NAME" "$status" "$tags" "${limit:-ALL}" "${EVENT_SHA:0:7}" "$AWX_URL" "$ui_type" "$job_id"
+            if [[ -n "$itsm_line" ]]; then
+              text+=$'\n'"${itsm_line}"
+            fi
             msg=$(jq -nc --arg text "$text" '{text: $text}')
             curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null \
               -X POST -H "Content-Type: application/json" -d "$msg" "$SLACK_WEBHOOK_URL" || true
@@ -154,18 +165,103 @@ jobs:
             return "$rc"
           }
 
+          load_servicenow_creds() {
+            SN_ENABLED=false
+            # Try Vault AppRole first when Vault is healthy
+            if [[ "${VAULT_HTTP:-}" == "200" && -n "${VAULT_SN_ROLE_ID:-}" && -n "${VAULT_SN_SECRET_ID:-}" ]]; then
+              local v_login v_token v_secret
+              v_login=$(jq -nc --arg r "$VAULT_SN_ROLE_ID" --arg s "$VAULT_SN_SECRET_ID" \
+                '{role_id: $r, secret_id: $s}')
+              v_token=$(curl -fsS --connect-timeout 5 --max-time 10 \
+                -X POST -H "Content-Type: application/json" -d "$v_login" \
+                "${VAULT_BASE}/v1/auth/approle/login" | jq -r '.auth.client_token // empty' || true)
+              if [[ -n "$v_token" ]]; then
+                v_secret=$(curl -fsS --connect-timeout 5 --max-time 10 \
+                  -H "X-Vault-Token: ${v_token}" \
+                  "${VAULT_BASE}/v1/secret/data/ci/servicenow" || true)
+                if [[ -n "$v_secret" ]]; then
+                  SN_HOST=$(jq -r '.data.data.host // empty' <<< "$v_secret")
+                  SN_USERNAME=$(jq -r '.data.data.username // empty' <<< "$v_secret")
+                  SN_PASSWORD=$(jq -r '.data.data.password // empty' <<< "$v_secret")
+                  export SN_HOST SN_USERNAME SN_PASSWORD
+                fi
+              fi
+            fi
+
+            if [[ -n "${SN_HOST:-}" && -n "${SN_USERNAME:-}" && -n "${SN_PASSWORD:-}" ]]; then
+              SN_ENABLED=true
+              echo "ServiceNow ITSM integration enabled (${SN_HOST})."
+            else
+              echo "::warning::ServiceNow credentials unavailable. Continuing without ITSM tickets."
+            fi
+          }
+
           launch_awx() {
-            local tags="$1" limit="$2" payload job_id rc=0
+            local tags="$1" limit="$2" payload job_id job_url rc=0
+            local targets_label="${limit:-ALL}"
+            local chg_json="" chg_number="" chg_sys_id="" chg_url=""
+            local inc_json="" inc_number="" inc_url="" itsm_line=""
+
+            # Open ServiceNow Standard Change Request
+            if [[ "$SN_ENABLED" == true ]]; then
+              chg_json=$(python3 scripts/servicenow_itsm.py create-chg \
+                --targets "$targets_label" \
+                --tags "$tags" \
+                --commit-sha "${EVENT_SHA:0:7}" \
+                --author "$EVENT_ACTOR" \
+                --run-url "$RUN_URL" || true)
+              if [[ -n "$chg_json" ]]; then
+                chg_number=$(jq -r '.number // empty' <<< "$chg_json")
+                chg_sys_id=$(jq -r '.sys_id // empty' <<< "$chg_json")
+                chg_url=$(jq -r '.url // empty' <<< "$chg_json")
+                echo "Opened ServiceNow Change: ${chg_number} (${chg_url})"
+              else
+                echo "::warning::Failed to create ServiceNow Change Request."
+              fi
+            fi
+
             payload=$(jq -nc --arg tags "$tags" --arg limit "$limit" \
               'if $limit != "" then {job_tags: $tags, limit: $limit} else {job_tags: $tags} end')
 
-            echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ${limit:-ALL}"
+            echo "Launching Template ${TEMPLATE_ID} with tags: ${tags} | limit: ${targets_label}"
             job_id=$(awx_api -X POST "${AWX_URL}/api/v2/job_templates/${TEMPLATE_ID}/launch/" \
               -H "Content-Type: application/json" -d "$payload" | jq -r '.job // .id')
+            job_url="${AWX_URL}/#/jobs/playbook/${job_id}/output"
             echo "Launched AWX Job #${job_id}"
 
             poll_awx "jobs/${job_id}/" "Job #${job_id}" 160 || rc=$?
-            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit" "playbook"
+
+            # Close Change Request (and open linked Incident on failure)
+            if [[ "$SN_ENABLED" == true && -n "$chg_sys_id" ]]; then
+              local sn_status="failed"
+              [[ "$rc" -eq 0 ]] && sn_status="successful"
+              python3 scripts/servicenow_itsm.py close-chg \
+                --sys-id "$chg_sys_id" \
+                --status "$sn_status" \
+                --awx-job-url "$job_url" \
+                --notes "AWX Job #${job_id} finished with status: ${POLL_STATUS:-timed_out}" || true
+              itsm_line="*Change:* <${chg_url}|${chg_number}> (${sn_status})"
+
+              if [[ "$rc" -ne 0 ]]; then
+                inc_json=$(python3 scripts/servicenow_itsm.py create-inc \
+                  --chg-number "$chg_number" \
+                  --chg-sys-id "$chg_sys_id" \
+                  --targets "$targets_label" \
+                  --tags "$tags" \
+                  --commit-sha "${EVENT_SHA:0:7}" \
+                  --awx-job-url "$job_url" \
+                  --run-url "$RUN_URL" \
+                  --notes "AWX Job #${job_id} status: ${POLL_STATUS:-timed_out}" || true)
+                if [[ -n "$inc_json" ]]; then
+                  inc_number=$(jq -r '.number // empty' <<< "$inc_json")
+                  inc_url=$(jq -r '.url // empty' <<< "$inc_json")
+                  echo "Opened ServiceNow Incident: ${inc_number} (${inc_url})"
+                  itsm_line+=" | *Incident:* <${inc_url}|${inc_number}>"
+                fi
+              fi
+            fi
+
+            notify_slack "$job_id" "${POLL_STATUS:-timed_out}" "$tags" "$limit" "playbook" "$itsm_line"
             return "$rc"
           }
 
@@ -185,6 +281,8 @@ jobs:
           VAULT_HTTP=$(<"$PROBE_DIR/vault")
           TARANAC_UP=$(<"$PROBE_DIR/taranac")
           LLDAP_UP=$(<"$PROBE_DIR/lldap")
+
+          load_servicenow_creds
 
           # 3. Select Primary vs. Break-Glass lane
           if [[ "$VAULT_HTTP" == "200" && "$TARANAC_UP" == "true" && "$LLDAP_UP" == "true" ]]; then
