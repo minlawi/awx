@@ -62,6 +62,21 @@ def get_chg_model_sys_id(change_type: str) -> str | None:
     return results[0]["sys_id"] if results else None
 
 
+def get_user_sys_id(username: str) -> str | None:
+    if not username:
+        return None
+    query = urllib.parse.urlencode(
+        {
+            "sysparm_query": f"user_name={username}^active=true",
+            "sysparm_fields": "sys_id,user_name",
+            "sysparm_limit": "1",
+        }
+    )
+    resp = sn_request("GET", f"/api/now/table/sys_user?{query}")
+    results = resp.get("result", [])
+    return results[0]["sys_id"] if results else None
+
+
 def get_group_sys_id(group_name: str) -> str | None:
     query = urllib.parse.urlencode(
         {
@@ -109,6 +124,10 @@ def cmd_create_chg(args: argparse.Namespace) -> None:
     if not group_sys_id:
         raise RuntimeError(f"Active ServiceNow group not found: {args.assignment_group}")
     create_payload["assignment_group"] = group_sys_id
+
+    assigned_sys_id = get_user_sys_id(args.author) or get_user_sys_id(os.environ.get("SN_USERNAME", ""))
+    if assigned_sys_id:
+        create_payload["assigned_to"] = assigned_sys_id
 
     resp = sn_request("POST", "/api/now/table/change_request", create_payload)
     result = resp["result"]
