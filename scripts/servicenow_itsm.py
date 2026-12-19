@@ -125,6 +125,8 @@ def cmd_create_chg(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Active ServiceNow group not found: {args.assignment_group}")
     create_payload["assignment_group"] = group_sys_id
 
+    if args.justification:
+        create_payload["justification"] = args.justification
     assigned_sys_id = get_user_sys_id(args.author) or get_user_sys_id(os.environ.get("SN_USERNAME", ""))
     if assigned_sys_id:
         create_payload["assigned_to"] = assigned_sys_id
@@ -189,9 +191,24 @@ def cmd_close_chg(args: argparse.Namespace) -> None:
     print(json.dumps({"number": resp["result"]["number"], "state": resp["result"]["state"]}))
 
 
+
+def _resolve_sys_id(table: str, value: str, fields: tuple[str, ...]) -> str:
+    if not value:
+        return ""
+    for f in fields:
+        qs = urllib.parse.urlencode({
+            "sysparm_query": f"{f}={value}",
+            "sysparm_fields": "sys_id",
+            "sysparm_limit": "1",
+        })
+        res = sn_request("GET", f"/api/now/table/{table}?{qs}")
+        rows = res.get("result", []) if isinstance(res, dict) else []
+        if rows and rows[0].get("sys_id"):
+            return rows[0]["sys_id"]
+    return ""
 def cmd_create_inc(args: argparse.Namespace) -> None:
     payload = {
-        "short_description": f"[GitOps Failure] AWX deploy failed for {args.targets} ({args.tags})",
+        "short_description": f"{args.title_prefix} {args.targets} ({args.tags})",
         "description": (
             f"Automated AWX deployment failed during Change Request {args.chg_number}.\n"
             f"- Target Devices: {args.targets}\n"
@@ -208,6 +225,20 @@ def cmd_create_inc(args: argparse.Namespace) -> None:
     if args.chg_sys_id:
         payload["caused_by"] = args.chg_sys_id
 
+    _caller_val = getattr(args, "caller", None) or "AWX NetOps"
+    _group_val = getattr(args, "assignment-group", None) if hasattr(args, "assignment-group") else (getattr(args, "assignment_group", None) or "Network")
+    _assignee_val = getattr(args, "assigned_to", None) or "AWX NetOps"
+    _inc_caller_id = _resolve_sys_id("sys_user", _caller_val, ("name", "user_name"))
+    _group_id = _resolve_sys_id("sys_user_group", _group_val, ("name",))
+    _assignee_id = _resolve_sys_id("sys_user", _assignee_val, ("name", "user_name"))
+    if _inc_caller_id:
+        payload["caller_id"] = _inc_caller_id
+    if _group_id:
+        payload["assignment_group"] = _group_id
+    if _assignee_id:
+        payload["assigned_to"] = _assignee_id
+    payload["impact"] = str(getattr(args, "impact", "3"))
+    payload["urgency"] = str(getattr(args, "urgency", "3"))
     resp = sn_request("POST", "/api/now/table/incident", payload)
     result = resp["result"]
     host = os.environ["SN_HOST"].rstrip("/")
@@ -230,6 +261,8 @@ def main() -> None:
     p_create.add_argument("--commit-sha", required=True)
     p_create.add_argument("--author", required=True)
     p_create.add_argument("--run-url", required=True)
+    p_create.add_argument("--chg-type", choices=["standard", "emergency"], default="standard")
+    p_create.add_argument("--justification", default="")
     p_create.add_argument("--assignment-group", default="Network")
     p_create.set_defaults(func=cmd_create_chg)
 
@@ -249,6 +282,12 @@ def main() -> None:
     p_inc.add_argument("--awx-job-url", required=True)
     p_inc.add_argument("--run-url", required=True)
     p_inc.add_argument("--notes", default="")
+    p_inc.add_argument("--title-prefix", default="[GitOps Failure]")
+    p_inc.add_argument("--impact", default="3")
+    p_inc.add_argument("--urgency", default="3")
+    p_inc.add_argument("--caller", default="AWX NetOps")
+    p_inc.add_argument("--assignment-group", default="Network")
+    p_inc.add_argument("--assigned-to", default="AWX NetOps")
     p_inc.set_defaults(func=cmd_create_inc)
 
     args = parser.parse_args()
